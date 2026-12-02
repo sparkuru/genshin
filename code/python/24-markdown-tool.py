@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# pip install Faker "mermaid-render>=0.14.1,<0.15"
+# pip install Faker rich "mermaid-render>=0.14.1,<0.15"
 """
 Markdown helper toolkit for better Typora / Markdown writing experience.
 
@@ -8,6 +8,7 @@ Sub-commands:
 - datamasking / dm    : Mask sensitive strings in markdown files using Faker, with undo support.
 - tableformat / tf    : Unflatten Word-pasted tables (restore merged-cell hierarchy).
 - mermaid / mm        : Render Mermaid diagrams to an image.
+- render              : Render Markdown to the terminal with Rich.
 """
 
 import argparse
@@ -18,11 +19,11 @@ import shutil
 import sys
 import tempfile
 from glob import glob
+from pathlib import Path
 from typing import Dict, List
+from urllib.parse import unquote
 
 from faker import Faker
-from pathlib import Path
-from urllib.parse import unquote
 
 DEBUG_MODE = False
 
@@ -172,6 +173,10 @@ def _build_main_epilog(script_name: str) -> str:
         C(f"  {script_name} mermaid", T["EXAMPLE"]),
         C(f"  {script_name} mermaid -o diagram.png < diagram.mmd", T["EXAMPLE"]),
         "",
+        C("  # 5) Render Markdown in the terminal", T["SUB_TITLE"]),
+        C(f"  {script_name} render /path/to/file.md", T["EXAMPLE"]),
+        C(f"  cat file.md | {script_name} render -", T["EXAMPLE"]),
+        "",
         C("Notes:", T["TITLE"]),
         C(
             "  cleanimg        : Unreferenced images are MOVED to /tmp by default.",
@@ -217,7 +222,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "- cleanimg / ci     : Clean unreferenced images in assets directory.\n"
             "- datamasking / dm  : Mask sensitive strings in markdown files using Faker or reversible markers.\n"
             "- tableformat / tf  : Unflatten Word-pasted tables (restore merged-cell hierarchy).\n"
-            "- mermaid / mm      : Render Mermaid diagrams to an image."
+            "- mermaid / mm      : Render Mermaid diagrams to an image.\n"
+            "- render            : Render Markdown to the terminal with Rich."
         ),
         formatter_class=ColoredHelpFormatter,
         epilog=_build_main_epilog(script_name),
@@ -439,6 +445,36 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help=CLIStyle.color(
             "Output .png or .svg file (default: mermaid.png, then mermaid-1.png, etc.)",
+            CLIStyle.COLORS["CONTENT"],
+        ),
+    )
+
+    render_parser = subparsers.add_parser(
+        "render",
+        help="Render Markdown to the terminal with Rich",
+        formatter_class=ColoredHelpFormatter,
+        description="Render a UTF-8 Markdown file to the terminal with Rich.",
+        epilog="\n".join(
+            [
+                CLIStyle.color("Examples:", CLIStyle.COLORS["TITLE"]),
+                CLIStyle.color(
+                    f"  {script_name} render /path/to/file.md",
+                    CLIStyle.COLORS["EXAMPLE"],
+                ),
+                CLIStyle.color(
+                    f"  cat file.md | {script_name} render -",
+                    CLIStyle.COLORS["EXAMPLE"],
+                ),
+                "",
+                CLIStyle.color("Install: pip install rich", CLIStyle.COLORS["CONTENT"]),
+            ]
+        ),
+    )
+    render_parser.add_argument(
+        "path",
+        metavar=CLIStyle.color("PATH", CLIStyle.COLORS["CONTENT"]),
+        help=CLIStyle.color(
+            "Markdown file to render, or - to read from standard input",
             CLIStyle.COLORS["CONTENT"],
         ),
     )
@@ -1654,7 +1690,45 @@ def _run_mermaid(args: argparse.Namespace) -> int:
             f"[ERROR] Output already exists: {output}", CLIStyle.COLORS["ERROR"]
         )
         return 1
-    CLIStyle.print(f"[OK] Image saved to: {saved_path.resolve()}", CLIStyle.COLORS["OK"])
+    CLIStyle.print(
+        f"[OK] Image saved to: {saved_path.resolve()}", CLIStyle.COLORS["OK"]
+    )
+    return 0
+
+
+def _run_render(args: argparse.Namespace) -> int:
+    """Render a Markdown file or standard input to the terminal."""
+    try:
+        rich_console = importlib.import_module("rich.console")
+        rich_markdown = importlib.import_module("rich.markdown")
+    except ModuleNotFoundError as exc:
+        if exc.name != "rich":
+            raise
+        print(
+            CLIStyle.color(
+                "[ERROR] Install Rich: pip install rich", CLIStyle.COLORS["ERROR"]
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        source = (
+            sys.stdin.read()
+            if args.path == "-"
+            else Path(args.path).expanduser().read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError) as exc:
+        print(
+            CLIStyle.color(
+                f"[ERROR] Cannot read {args.path}: {exc}", CLIStyle.COLORS["ERROR"]
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    markdown = rich_markdown.Markdown(source, justify="left", hyperlinks=False)
+    rich_console.Console().print(markdown)
     return 0
 
 
@@ -1681,6 +1755,8 @@ def main() -> int:
             return _run_tableformat(args)
         if args.command in ("mermaid", "mm"):
             return _run_mermaid(args)
+        if args.command == "render":
+            return _run_render(args)
         CLIStyle.print(
             f"[ERROR] Unknown command: {args.command}", CLIStyle.COLORS["ERROR"]
         )

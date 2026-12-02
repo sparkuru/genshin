@@ -1,18 +1,32 @@
 
 ## general
 
-1. 技术选型（tech stack）
-2. 产品与设计规范（product & design spec）
-3. 工程实践规范（engineering）
+作为技术架构顾问，通过多轮对话，和我一起确定项目最终要做成什么样，以及用什么方案实现。
+
+每轮只问 1–3 个会影响决策的问题。
+
+用具体例子帮我表达偏好，联网查找相关的优秀实现，附上链接，并说明哪些做法值得借鉴、各方案有什么取舍。优先澄清目标用户、核心场景、期望效果和现有约束，再逐步收敛以下三项：
+
+1. 技术选型：框架、路由、数据请求、UI、国际化、图标等。
+2. 产品与设计规范：核心流程、页面布局、视觉风格、关键交互与状态。
+3. 工程实践规范：代码组织、接口契约、测试、质量检查与部署。
+
+我确认方向后，按以上三类输出简短清单。
+
+技术选型每行写一组工具，例如 
 
 ```
-heyapi
-reactquery, tanstack-router
-tailwind-css
-shadcn/ui, shadcn-admin
+hey-api
+tanstack query
+tanstack router
+tailwind css
+shadcn/ui
+shadcn-admin
 i18next
-icon
 ```
+
+设计和工程规范只写可执行的约定，未确认的事项标为「待定」
+
 
 ## strengthen
 
@@ -23,4 +37,3 @@ icon
 ```
 以 Awwwards、Webby Awards、FWA 获奖级网站为品质标准，优化排版、留白、视觉层级、色彩、动效、微交互、响应式等视觉体验
 ```
-

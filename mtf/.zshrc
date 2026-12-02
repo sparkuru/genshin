@@ -1130,19 +1130,19 @@ ggit() {
     esac
 }
 
-activate() {
-	DESCRIPTION="activate python virtual environment by finding .pyvenv.cfg in current directory"
-    default_max_depth=3
-    current_path=$(pwd)
-    pyvenv_cfg_path=$(find $current_path -maxdepth $default_max_depth -type f -path "*/.pyvenv.cfg")
-    if [[ -z "$pyvenv_cfg_path" ]]; then
-        echo "${RED}no venv found${NC}"
-        return 1
-    fi
-    python_venv_root_path=$(dirname "$pyvenv_cfg_path")
-    source "$python_venv_root_path/bin/activate"
-    echo "${GREEN}activated venv: $python_venv_root_path${NC}"
-}
+# activate() {
+# 	DESCRIPTION="activate python virtual environment by finding .pyvenv.cfg in current directory"
+#     default_max_depth=3
+#     current_path=$(pwd)
+#     pyvenv_cfg_path=$(find $current_path -maxdepth $default_max_depth -type f -path "*/.pyvenv.cfg")
+#     if [[ -z "$pyvenv_cfg_path" ]]; then
+#         echo "${RED}no venv found${NC}"
+#         return 1
+#     fi
+#     python_venv_root_path=$(dirname "$pyvenv_cfg_path")
+#     source "$python_venv_root_path/bin/activate"
+#     echo "${GREEN}activated venv: $python_venv_root_path${NC}"
+# }
 
 
 ## base on custom script, python, shellscript, etc.
@@ -1336,7 +1336,7 @@ request2curl() {
     python3 $request2curl_path "$@"
 }
 
-mdtool() {
+md() {
 	DESCRIPTION="python script: markdown toolkit"
     this_script_path="code/python/24-markdown-tool.py"
     if [[ -f "$local_repo_path/$this_script_path" ]]; then

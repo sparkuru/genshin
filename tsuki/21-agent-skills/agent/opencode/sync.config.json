@@ -1,0 +1,18 @@
+{
+  "profiles": {
+    "cli.json": {
+      "defaults": {
+        "$schema": "https://opencode.ai/v2/cli.json"
+      },
+      "managed": {
+        "keybinds": {
+          "session.first": ["ctrl+g", "alt+home", "kphome"],
+          "session.last": ["ctrl+alt+g", "kpend"],
+          "input.line.home": ["ctrl+a", "home"],
+          "input.line.end": ["ctrl+e", "end"],
+          "input.newline": ["shift+return", "ctrl+return", "alt+return", "ctrl+j"]
+        }
+      }
+    }
+  }
+}
