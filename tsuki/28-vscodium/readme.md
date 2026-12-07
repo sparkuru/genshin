@@ -1,6 +1,6 @@
 # VSCodium
 
-`unix-vscodium.sh` is the Unix implementation (currently Linux); `windows-vscodium.ps1` adapts installation and extension management to Windows and also supports `upgrade`. Configuration and extension lists stay in `config/`.
+`unix-vscodium.sh` is the Linux implementation; `windows-vscodium.ps1` adapts installation and extension management to Windows and also supports `upgrade`. `mac-vscodium.sh` synchronizes configuration for an existing macOS installation. Configuration and extension lists stay in `config/`.
 
 | Command | Behavior |
 | --- | --- |
@@ -39,6 +39,18 @@ bash ./unix-vscodium.sh remove --path ~/cargo/bin/vscodium
 ```
 
 The Linux installer creates `~/.local/bin/codium` and a desktop entry. `local sync` links settings and keybindings from the current repository into `${XDG_CONFIG_HOME:-~/.config}/VSCodium/User/`. `repo sync` copies local files into the current repository, dereferencing source links and replacing destination links rather than writing through them. Existing matching local links are left in place; repository links are materialized before linking local files to prevent cycles. Replaced files and links are retained as `/tmp/vscodium-<filename>.backup.*`, and each backup path is printed. Each settings target is independent. Extension installation keeps additional local extensions; exporting replaces the repository list, including with an empty list when none are installed. Use `CODIUM_BIN` to select another CLI. The updater defaults to `~/.vscode-oss/extensions`; use `--extensions-dir DIR` to override it.
+
+macOS usage:
+
+```bash
+bash ./mac-vscodium.sh local sync
+bash ./mac-vscodium.sh local sync settings
+bash ./mac-vscodium.sh local sync extensions
+bash ./mac-vscodium.sh repo sync keybindings --force
+bash ./mac-vscodium.sh repo sync extensions --force
+```
+
+The macOS script copies settings and keybindings to `~/Library/Application Support/VSCodium/User/` and installs missing IDs from `config/extensions.txt` into `~/.vscode-oss/extensions`. It keeps additional extensions and reports failed or unverified installations. Copies leave existing matching files untouched. Replacing a differing file or symbolic link requires `--force`; originals are saved in a unique temporary backup directory, and each backup path is printed. `repo sync` copies local files and exports installed extension IDs, so check the destination before using `--force`, especially when the installed extension list is empty. The shared files are copied unchanged, including their Linux-specific paths and literal keyboard modifiers. Use `--user-dir DIR`, `--extensions-dir DIR`, or `--codium-bin FILE` (or `CODIUM_BIN`) to select different locations. This script does not install, remove, or update the application itself.
 
 Windows usage (PowerShell 5.1 or newer):
 
