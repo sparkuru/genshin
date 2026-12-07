@@ -155,7 +155,7 @@ to_install_list=(
 	krita xournalpp
 	xvfb asciinema
 	yt-dlp
-	xclip
+	xclip wl-clipboard
 )
 
 progress "Updating package index and installing system packages"

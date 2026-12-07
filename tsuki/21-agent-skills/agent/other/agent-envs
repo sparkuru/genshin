@@ -1,10 +1,10 @@
-# Create a service account API key with Inference only permission in OpenCode Console (https://opencode.ai/console), then export OPENCODE_API_KEY.
+# <-/ Create a service account API key with Inference only permission in OpenCode Console (https://opencode.ai/console), then export OPENCODE_API_KEY. /->
 ## export OPENCODE_API_KEY=
 
-# Claude Code through OpenCode Go.
+# <-/ Claude Code through OpenCode Go. /->
 export ANTHROPIC_BASE_URL='https://opencode.ai/inference/go/anthropic'
 
-# Keep the service account key machine-local and derive the Claude Code token.
+## Keep the service account key machine-local and derive the Claude Code token.
 unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
 if [ -n "${OPENCODE_API_KEY:-}" ]; then
 	export ANTHROPIC_AUTH_TOKEN="$OPENCODE_API_KEY"
@@ -12,17 +12,32 @@ else
 	printf '%s\n' 'OpenCode Go API key is unavailable; set OPENCODE_API_KEY locally using a Console service account key.' >&2
 fi
 
-## Change these IDs to select other Go models with a Messages endpoint.
+## OpenCode Go translates text models to the Messages API when needed.
 ### claude: claude-haiku-5-5
+### deepseek: deepseek-v4.1-flash
+### kimi: kimi-k3.1-pro
+### glm: glm-5.3, glm-5.3-flash (glm-5.3 is text-only)
+### mimo: mimo-v2.6-pro, mimo-v2.6-flash
+### minimax: minimax-m3, minimax-m3.1-flash, minimax-m4
+### longcat: longcat-2.5
+### hy: hy4, hy4-flash
+### openai: gpt-6-luna, gpt-5.6-luna
 ### qwen: qwen3.8-max, qwen3.8-flash, qwen3.7-plus
-### minimax: minimax-m3
-export ANTHROPIC_MODEL='qwen3.8-flash'
-export ANTHROPIC_DEFAULT_OPUS_MODEL='minimax-m3'
-export ANTHROPIC_DEFAULT_SONNET_MODEL='qwen3.8-flash'
+## DeepSeek and LongCat require Global regions in the workspace privacy settings.
+export ANTHROPIC_MODEL='deepseek-v4.1-flash[1m]'
+export ANTHROPIC_DEFAULT_OPUS_MODEL='minimax-m4[1m]'
+export ANTHROPIC_DEFAULT_SONNET_MODEL='kimi-k3.1-pro[1m]'
 export ANTHROPIC_DEFAULT_HAIKU_MODEL='claude-haiku-5-5'
+## Fallback for unrecognized model IDs without a [1m] suffix.
+## For models with at least 1M context, append [1m] to the ID or alias, e.g.
+## 'kimi-k3.1-pro[1m]' or /model opus[1m]; Claude Code strips the suffix.
+## Check the provider's input limit; [1m] does not increase model capacity.
 export CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000
-export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1
+## This global compaction window overrides per-model settings and is capped by the assumed window.
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW=600000
+## Clear inherited values; Claude Code settings may still supply this override.
+unset CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT
 export CLAUDE_CODE_AUTO_MODE_SERVER=0
 export DISABLE_AUTOUPDATER=1
 
-# Machine-local variables listed in sync.sh are prepended during synchronization.
+# <-/ Machine-local variables listed in sync.sh are prepended during synchronization. /->

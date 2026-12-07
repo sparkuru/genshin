@@ -15,10 +15,7 @@ ms-azuretools.vscode-containers
 ms-azuretools.vscode-docker
 ms-ceintl.vscode-language-pack-zh-hans
 ms-vscode.hexeditor
-openai.chatgpt
-openai.codex-audio
 pkief.material-icon-theme
-prometheus.prometheus
 redhat.vscode-xml
 redhat.vscode-yaml
 sketchbuch.vsc-workspace-sidebar

@@ -14,7 +14,7 @@ import sys
 import traceback
 from pathlib import Path
 from types import ModuleType
-from typing import NoReturn, Sequence, TextIO
+from typing import Callable, Literal, NoReturn, Sequence, TextIO
 
 try:
     import readline  # noqa: F401 -- enables editable terminal input
@@ -138,11 +138,11 @@ def choose(label: str, options: Sequence[tuple[str, str]], back: bool = False) -
 def build_parser() -> ColoredArgumentParser:
     """Expose interactive authoring and automatic existing-file metadata."""
     parser = ColoredArgumentParser(
-        description="Create a post or memo, or normalize existing Markdown with format PATH.",
+        description="Create a post, page, or memo, or normalize existing Markdown with format PATH.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n  ./add.py\n  ./add.py post --editor 'code --wait'\n"
-            "  ./add.py memo\n  ./add.py --init\n  ./add.py --env-file /path/to/blog.env\n"
+            "  ./add.py page\n  ./add.py memo\n  ./add.py --init\n  ./add.py --env-file /path/to/blog.env\n"
             "  ./add.py format /path/to/blog/posts/category/article.md\n"
             "  ./add.py format pages/about.md --preview\n\n"
             "Configuration:\n  Read .env beside add.py, or the file selected with --env-file.\n"
@@ -154,7 +154,7 @@ def build_parser() -> ColoredArgumentParser:
             "  Values are literal; comments and single/double quotes are supported.\n\n"
             "Environment / .env keys:\n"
             "  FIREFLY_REPO_ROOT: tooling checkout\n"
-            "  DEFAULT_DRAFT: default draft for new posts, memos, and format inference (true/false, default: true)\n"
+            "  DEFAULT_DRAFT: default draft for new posts, pages, memos, and format inference (true/false, default: true)\n"
             "  VISUAL, EDITOR: editor command (default: vi)\n"
             "  NO_COLOR: disable terminal colors\n\n"
             "  FIREFLY_SITE_CONFIG_PATH: optional repository-relative site TOML path\n\n"
@@ -180,6 +180,7 @@ def build_parser() -> ColoredArgumentParser:
         for name, help_text in (
             ("post", "Choose a post folder, then write an article."),
             ("memo", "Create a timestamped memo, then edit it."),
+            ("page", "Create a page in pages/, then write its content."),
         )
     ]
     format_parser = commands.add_parser(
@@ -224,7 +225,7 @@ def build_parser() -> ColoredArgumentParser:
             "--draft",
             metavar="true|false",
             default=argparse.SUPPRESS,
-            help="default draft for new posts/memos and format inference; overrides DEFAULT_DRAFT (default: true)",
+            help="default draft for new posts/pages/memos and format inference; overrides DEFAULT_DRAFT (default: true)",
         )
     for command_parser in [parser, *children, format_parser]:
         command_parser.add_argument(
@@ -366,7 +367,7 @@ def create_env_file(
         draft_value = read_line(
             "DEFAULT_DRAFT",
             str(draft_suggested),
-            "Enter true to keep new content as drafts, false to publish immediately by default. Posts, memos, and format inference share this default.",
+            "Enter true to keep new content as drafts, false to publish immediately by default. Posts, pages, memos, and format inference share this default.",
         ).strip()
         if not draft_value:
             emit("A default draft value is required.", "WARNING")
@@ -494,9 +495,7 @@ def front_matter_has_draft(source: Path) -> bool:
     match = re.match(r"\A---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)", text)
     if not match:
         return False
-    return any(
-        re.match(r"\s*draft\s*:", line) for line in match.group(1).splitlines()
-    )
+    return any(re.match(r"\s*draft\s*:", line) for line in match.group(1).splitlines())
 
 
 def apply_default_draft_to_memo(target: Path, default_draft: bool) -> None:
@@ -678,8 +677,10 @@ def choose_filename(
         return target
 
 
-def make_read_post_field(default_draft: bool = True):
-    """Build the post prompt adapter with a configurable draft default."""
+def make_read_post_field(
+    default_draft: bool = True, content_type: Literal["post", "page"] = "post"
+) -> Callable[[str, str | None], str]:
+    """Build the article prompt adapter with a configurable draft default."""
 
     def read_post_field(prompt: str, default: str | None = None) -> str:
         """Adapt existing post metadata prompts while retaining backend validation."""
@@ -703,7 +704,7 @@ def make_read_post_field(default_draft: bool = True):
             )
         if prompt.startswith("Create this article?"):
             return read_line(
-                "Save this post? [Y/n]",
+                f"Save this {content_type}? [Y/n]",
                 hint="Press Enter to save, or n to discard the temporary content.",
             )
         return read_line(prompt, default, hints.get(prompt, ""))
@@ -748,6 +749,41 @@ def create_post(
     )
     target = choose_filename(directory, default_post_filename(directory), article)
     section("3/3", "Metadata, editor, and save confirmation")
+    return write_article(
+        content_root, article, target, "post", editor_spec, log, default_draft
+    )
+
+
+def create_page(
+    content_root: Path,
+    firefly_root: Path,
+    editor_spec: str,
+    log: bool = False,
+    default_draft: bool = True,
+) -> int:
+    """Create a page directly in the workspace's pages directory."""
+    article = load_article_tools(firefly_root)
+    directory = content_root / "pages"
+    if directory.is_symlink() or not directory.is_dir():
+        raise AuthoringError(f"A regular directory is required: {directory}")
+    section("1/2", "Name the page")
+    target = choose_filename(directory, "new-page.md", article)
+    section("2/2", "Metadata, editor, and save confirmation")
+    return write_article(
+        content_root, article, target, "page", editor_spec, log, default_draft
+    )
+
+
+def write_article(
+    content_root: Path,
+    article: ModuleType,
+    target: Path,
+    content_type: Literal["post", "page"],
+    editor_spec: str,
+    log: bool,
+    default_draft: bool,
+) -> int:
+    """Run the shared article editor and validated save workflow."""
     emit(f"Editor: {editor_spec}", "SUB_TITLE")
     emit(f"Default draft: {str(default_draft).lower()}", "SUB_TITLE")
     emit(
@@ -755,7 +791,7 @@ def create_post(
         "The final confirmation saves the Markdown file in the selected folder.",
         "EXAMPLE",
     )
-    article.read_line = make_read_post_field(default_draft)
+    article.read_line = make_read_post_field(default_draft, content_type)
     previous_directory = Path.cwd()
     try:
         os.chdir(content_root)
@@ -763,7 +799,7 @@ def create_post(
             "--blog-root",
             str(content_root),
             "--collection",
-            "posts",
+            f"{content_type}s",
             "--editor",
             editor_spec,
             target.relative_to(content_root).as_posix(),
@@ -775,9 +811,9 @@ def create_post(
         os.chdir(previous_directory)
     if result == 0:
         emit(
-            f"Saved post: {target}"
+            f"Saved {content_type}: {target}"
             if target.is_file()
-            else "Cancelled; the post was not saved.",
+            else f"Cancelled; the {content_type} was not saved.",
             "SUCCESS" if target.is_file() else "WARNING",
         )
     return result
@@ -892,7 +928,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         content_type = options.content_type
         if content_type is None:
             section("Start", "What would you like to write?")
-            content_type = ("post", "memo")[
+            content_type = ("post", "memo", "page")[
                 choose(
                     "Content type",
                     [
@@ -901,6 +937,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                             "Add memo",
                             "short note with an automatic ID and UTC timestamp",
                         ),
+                        ("Add page", "page with title, summary, layout, and slug"),
                     ],
                 )
             ]
@@ -923,6 +960,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
             )
         if content_type == "post":
             return create_post(
+                content_root,
+                firefly_root,
+                editor_spec,
+                getattr(options, "log", False),
+                default_draft,
+            )
+        if content_type == "page":
+            return create_page(
                 content_root,
                 firefly_root,
                 editor_spec,

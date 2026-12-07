@@ -9,7 +9,9 @@ readonly -a UNSYNCED_VARIABLES=(
 )
 readonly STYLE_RESET=$'\033[0m'
 readonly STYLE_TITLE=$'\033[1;36m'
+readonly STYLE_INFO=$'\033[0;36m'
 readonly STYLE_SUCCESS=$'\033[0;32m'
+readonly STYLE_WARNING=$'\033[1;33m'
 readonly STYLE_ERROR=$'\033[1;31m'
 
 temp_dir=""
@@ -24,18 +26,59 @@ color_text() {
 	fi
 }
 
+print_colored_line() {
+	color_text "$1" "$2"
+	printf '\n'
+}
+
+print_opencode_status() {
+	local version_dir=$1 command_name command_path version
+	local found_cli=false unverified_path=""
+	local version_pattern='(^|[[:space:]])([vV]?2([.][0-9]+){1,2}([-+][[:alnum:].+-]+)?)([[:space:]]|$)'
+	local any_version_pattern='(^|[[:space:]])[vV]?[0-9]+[.][0-9]+'
+
+	mkdir -p -- "$version_dir/config" "$version_dir/data" "$version_dir/cache" "$version_dir/state"
+	for command_name in opencode2 opencode; do
+		command_path=$(type -P "$command_name") || continue
+		found_cli=true
+		if ! version=$(XDG_CONFIG_HOME="$version_dir/config" \
+			XDG_DATA_HOME="$version_dir/data" \
+			XDG_CACHE_HOME="$version_dir/cache" \
+			XDG_STATE_HOME="$version_dir/state" \
+			"$command_path" --version 2>/dev/null); then
+			[[ -n "$unverified_path" ]] || unverified_path=$command_path
+			continue
+		fi
+		if [[ "$version" =~ $version_pattern ]]; then
+			print_colored_line "$STYLE_SUCCESS" "OpenCode 2 detected: $command_path (${BASH_REMATCH[2]})"
+			return 0
+		fi
+		if [[ ! "$version" =~ $any_version_pattern && -z "$unverified_path" ]]; then
+			unverified_path=$command_path
+		fi
+	done
+
+	if [[ -n "$unverified_path" ]]; then
+		print_colored_line "$STYLE_WARNING" "OpenCode found at $unverified_path, but its version could not be verified."
+	elif [[ "$found_cli" == true ]]; then
+		print_colored_line "$STYLE_WARNING" 'OpenCode 2 not found on PATH; another OpenCode version is installed.'
+	else
+		print_colored_line "$STYLE_WARNING" 'OpenCode 2 not found on PATH.'
+	fi
+}
+
 print_setup_notice() {
-	printf '%s\n' "$(color_text "$STYLE_TITLE" 'Setup requirements:')"
+	print_colored_line "$STYLE_TITLE" 'Setup requirements:'
 	cat <<'SETUP'
-Requires OpenCode 2. In OpenCode Console, open Keys and create a service account
-API key with Inference only permission for a workspace subscribed to Go:
+In OpenCode Console, open Keys and create a service account API key with
+Inference only permission for a workspace subscribed to Go:
 https://opencode.ai/console
 SETUP
-	printf 'Save the key as OPENCODE_API_KEY in %s before syncing.\n' "$1"
+	print_colored_line "$STYLE_INFO" "Save the key as OPENCODE_API_KEY in $1 before syncing."
 }
 
 usage() {
-	printf '%s\n' "$(color_text "$STYLE_TITLE" "Usage: $SCRIPT_NAME [--dry-run] [--target-file PATH]")" >&2
+	print_colored_line "$STYLE_TITLE" "Usage: $SCRIPT_NAME [--dry-run] [--target-file PATH]" >&2
 	cat >&2 <<'USAGE'
 
 Sync agent-envs to ~/.config/.agent-envs, replacing shared configuration and
@@ -57,7 +100,7 @@ USAGE
 }
 
 die() {
-	printf '%s\n' "$(color_text "$STYLE_ERROR" "Error: $*")" >&2
+	print_colored_line "$STYLE_ERROR" "Error: $*" >&2
 	exit 1
 }
 
@@ -146,11 +189,11 @@ main() {
 	[[ ! "$source_path" -ef "$target_path" ]] || die "target must differ from the source file"
 	# Syntax checks must not echo credential-bearing source lines on failure.
 	bash -n "$source_path" 2>/dev/null || die "source shell syntax is invalid"
-	print_setup_notice "$target_path"
-
 	umask 077
 	temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/agent-envs-sync.XXXXXXXXXX")
 	trap cleanup EXIT
+	print_opencode_status "$temp_dir"
+	print_setup_notice "$target_path"
 	: >"$temp_dir/local-envs"
 	if [[ -f "$target_path" ]]; then
 		select_env_lines "$target_path" "$temp_dir/local-envs" all "$preserved_names"
@@ -167,10 +210,10 @@ main() {
 	bash -n "$temp_dir/agent-envs" 2>/dev/null || die "merged shell syntax is invalid"
 	if [[ -f "$target_path" && ! -L "$target_path" ]] && cmp -s -- "$temp_dir/agent-envs" "$target_path"; then
 		[[ "$dry_run" == true ]] || chmod 600 -- "$target_path"
-		printf '%s\n' "$(color_text "$STYLE_SUCCESS" 'Agent environment configuration is already synced.')"
+		print_colored_line "$STYLE_SUCCESS" 'Agent environment configuration is already synced.'
 		return 0
 	fi
-	printf 'Sync shared configuration and preserve local credentials: %s\n' "$target_path"
+	print_colored_line "$STYLE_INFO" "Sync shared configuration and preserve local credentials: $target_path"
 	[[ "$dry_run" != true ]] || return 0
 
 	target_dir=$(dirname -- "$target_path")
@@ -180,14 +223,14 @@ main() {
 		backup_path=$(mktemp "${TMPDIR:-/tmp}/${target_path##*/}.backup.XXXXXXXXXX")
 		cp -- "$target_path" "$backup_path"
 		chmod 600 -- "$backup_path"
-		printf 'Backup: %s\n' "$backup_path"
+		print_colored_line "$STYLE_INFO" "Backup: $backup_path"
 	fi
 	staged_path=$(mktemp "$target_dir/.agent-envs-sync.XXXXXXXXXX")
 	cp -- "$temp_dir/agent-envs" "$staged_path"
 	chmod 600 -- "$staged_path"
 	mv -f -- "$staged_path" "$target_path"
 	staged_path=""
-	printf '%s\n' "$(color_text "$STYLE_SUCCESS" "Synced agent environment configuration to $target_path")"
+	print_colored_line "$STYLE_SUCCESS" "Synced agent environment configuration to $target_path"
 }
 
 main "$@"
