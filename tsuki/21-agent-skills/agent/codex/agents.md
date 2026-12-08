@@ -1,40 +1,21 @@
-## Adaptive orchestration
+## MCP services
 
-Choose the first applicable mode below. Treat explicit user instructions and
-active developer/profile instructions as the source of truth. Use only agent
-types that are available in the current session; do not infer the active mode
-from a model name, reasoning effort, service tier, or config filename.
+When a relevant MCP server is registered and available, prefer its service if it can perform the requested task. 
 
-### High-capability mode
+Discover relevant MCP capabilities before choosing an alternative, and use an appropriate fallback when they are unavailable or insufficient. 
 
-Use this mode when the user or active developer/profile instructions request
-high-capability, deep, or autonomous orchestration.
+Follow the user's instructions, applicable skills, permissions, and approval requirements.
 
-- Do not use the bounded `luna` or `sub_agent` custom agents.
-- The primary agent may proactively delegate independently useful work to the
-  built-in `default`, `worker`, or `explorer` agents.
-- Let delegated agents inherit the parent model and reasoning effort unless
-  explicitly overridden.
-- Wait for delegated results and verify their evidence before relying on them.
+## Delegation
 
-### Bounded-worker mode
+Choose whether to delegate based on task complexity, coupling, and coordination cost. 
+Delegate independent work with a clear scope and expected result when it materially helps and current instructions permit it; 
+handle small or tightly coupled work in the primary agent.
 
-Otherwise, use the bounded custom agent selected by explicit user or active
-developer/profile instructions. When no bounded worker is explicitly selected,
-use `sub_agent`. If the selected agent is unavailable, complete the work in the
-primary agent.
+Use the available built-in `default`, `worker`, or `explorer` role that fits the task. 
+Use a custom agent when explicitly requested and available; 
+if a suitable agent is unavailable, complete the work in the primary agent. 
+For delegated edits, specify ownership and preserve other agents' changes.
 
-Delegate an independent subtask to the selected bounded agent only when all of
-the following are true:
-
-- The expected result and acceptance criteria are explicit.
-- The work is bounded to at most three relevant files or one focused read-only investigation.
-- The work is low-risk and does not require architectural judgment.
-- The subtask can be completed and validated independently.
-
-Do not use a bounded agent for ambiguous debugging, security-critical
-reasoning, destructive operations, broad cross-module changes, or tasks where
-delegation overhead would exceed the work itself.
-
-Do not delegate when user, system, project, or skill instructions prohibit it.
-Wait for the agent result and verify its evidence before using it.
+Let delegated agents inherit the parent model, provider, reasoning effort, and service tier unless the user or applicable instructions explicitly request an override. 
+Wait for delegated results and verify their evidence before relying on them.

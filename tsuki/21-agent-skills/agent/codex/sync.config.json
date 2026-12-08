@@ -42,14 +42,7 @@
         "model_reasoning_effort": "high",
         "service_tier": "default"
       },
-      "managed": {
-        "agents": {
-          "sub_agent": {
-            "description": "Bounded low-risk worker for explicit small tasks that benefit from exhaustive checking and fast completion.",
-            "config_file": "agents/sub_agent.toml"
-          }
-        }
-      }
+      "managed": {}
     },
     "deep.config.toml": {
       "defaults": {
@@ -58,7 +51,7 @@
         "service_tier": "default"
       },
       "managed": {
-        "developer_instructions": "High-capability orchestration mode is active for this profile.\n\nDo not select the `sub_agent` agent. Delegate independently useful work to the\nbuilt-in `default`, `worker`, or `explorer` agents when it helps; let them\ninherit this profile's model and reasoning effort unless explicitly overridden.\nWait for delegated results and verify their evidence before relying on them.\n"
+        "developer_instructions": "High-capability orchestration mode is active for this profile.\n\nDelegate independently useful work to available built-in `default`, `worker`, or `explorer` agents when it helps; let them inherit this profile's model and reasoning effort unless explicitly overridden. Wait for delegated results and verify their evidence before relying on them.\n"
       }
     },
     "luna.config.toml": {
@@ -67,14 +60,7 @@
         "model_reasoning_effort": "max",
         "service_tier": "fast"
       },
-      "managed": {
-        "agents": {
-          "sub_agent": {
-            "description": "Bounded low-risk worker for explicit small tasks that benefit from exhaustive checking and fast completion.",
-            "config_file": "agents/sub_agent.toml"
-          }
-        }
-      }
+      "managed": {}
     },
     "opencode.config.toml": {
       "defaults": {
@@ -85,7 +71,7 @@
       "managed": {
         "model_provider": "opencode-go",
         "model_catalog_json": "opencode.models.json",
-        "developer_instructions": "Choose whether to delegate based on task complexity, coupling, and the cost of\ncoordination. Complete small or tightly coupled tasks in the primary agent.\nDelegate only when a subtask has a clear scope and can be completed and\nvalidated independently, and delegation materially helps the overall task.\n\nFor this profile, use available built-in `default`, `worker`, or `explorer`\nagents for delegation. Do not use the custom `luna` or `sub_agent` roles, which\noverride model settings. If a suitable built-in role is unavailable, complete\nthe work in the primary agent.\n\nDelegated agents must inherit the active OpenCode Go model, model provider,\nprovider configuration, reasoning effort, and service tier unless the user\nexplicitly requests an override. Keep API keys in the configured environment;\ndo not copy their values into prompts or files, or silently switch providers.\nWait for delegated results and verify their evidence before relying on them.\n",
+        "developer_instructions": "Choose whether to delegate based on task complexity, coupling, and the cost of coordination. Complete small or tightly coupled tasks in the primary agent. Delegate only when a subtask has a clear scope and can be completed and validated independently, and delegation materially helps the overall task.\n\nFor this profile, use available built-in `default`, `worker`, or `explorer` agents for delegation. Do not use custom roles that override this profile's model settings. If a suitable built-in role is unavailable, complete the work in the primary agent.\n\nDelegated agents must inherit the active OpenCode Go model, model provider, provider configuration, reasoning effort, and service tier unless the user explicitly requests an override. Keep API keys in the configured environment; do not copy their values into prompts or files, or silently switch providers. Wait for delegated results and verify their evidence before relying on them.\n",
         "model_providers": {
           "opencode-go": {
             "name": "OpenCode Go",
