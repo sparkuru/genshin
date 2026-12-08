@@ -1,11 +1,13 @@
 # VSCodium
 
-`unix-vscodium.sh` is the Linux implementation; `windows-vscodium.ps1` adapts installation and extension management to Windows and also supports `upgrade`. `mac-vscodium.sh` synchronizes configuration for an existing macOS installation. Configuration and extension lists stay in `config/`.
+`unix-vscodium.sh` manages VSCodium on Linux, `windows-vscodium.ps1` on Windows, and `mac-vscodium.sh` on Apple Silicon macOS.
+
+Configuration and extension lists stay in `config/`.
 
 | Command | Behavior |
 | --- | --- |
 | `install` | Install VSCodium from a supplied platform archive |
-| `upgrade` (Windows) | Download the latest stable VSCodium ZIP into `%TEMP%` and replace the installed application |
+| `upgrade` (Windows, macOS) | Download and verify the latest stable VSCodium ZIP, then replace the installed application with a backup |
 | `remove` | Remove the selected VSCodium installation |
 | `local sync` | Synchronize settings, keybindings, and extensions from repository to local |
 | `repo sync` | Synchronize settings, keybindings, and extensions from local to repository |
@@ -40,17 +42,28 @@ bash ./unix-vscodium.sh remove --path ~/cargo/bin/vscodium
 
 The Linux installer creates `~/.local/bin/codium` and a desktop entry. `local sync` links settings and keybindings from the current repository into `${XDG_CONFIG_HOME:-~/.config}/VSCodium/User/`. `repo sync` copies local files into the current repository, dereferencing source links and replacing destination links rather than writing through them. Existing matching local links are left in place; repository links are materialized before linking local files to prevent cycles. Replaced files and links are retained as `/tmp/vscodium-<filename>.backup.*`, and each backup path is printed. Each settings target is independent. Extension installation keeps additional local extensions; exporting replaces the repository list, including with an empty list when none are installed. Use `CODIUM_BIN` to select another CLI. The updater defaults to `~/.vscode-oss/extensions`; use `--extensions-dir DIR` to override it.
 
-macOS usage:
+macOS usage (Apple Silicon):
 
 ```bash
+bash ./mac-vscodium.sh install --archive ~/Downloads/VSCodium-darwin-arm64.zip
+bash ./mac-vscodium.sh upgrade --check
+bash ./mac-vscodium.sh upgrade
 bash ./mac-vscodium.sh local sync
 bash ./mac-vscodium.sh local sync settings
+bash ./mac-vscodium.sh local sync settings --link
 bash ./mac-vscodium.sh local sync extensions
-bash ./mac-vscodium.sh repo sync keybindings --force
-bash ./mac-vscodium.sh repo sync extensions --force
+bash ./mac-vscodium.sh repo sync keybindings
+bash ./mac-vscodium.sh repo sync extensions
+bash ./mac-vscodium.sh update extensions --check
+bash ./mac-vscodium.sh update extensions
+bash ./mac-vscodium.sh remove
 ```
 
-The macOS script copies settings and keybindings to `~/Library/Application Support/VSCodium/User/` and installs missing IDs from `config/extensions.txt` into `~/.vscode-oss/extensions`. It keeps additional extensions and reports failed or unverified installations. Copies leave existing matching files untouched. Replacing a differing file or symbolic link requires `--force`; originals are saved in a unique temporary backup directory, and each backup path is printed. `repo sync` copies local files and exports installed extension IDs, so check the destination before using `--force`, especially when the installed extension list is empty. The shared files are copied unchanged, including their Linux-specific paths and literal keyboard modifiers. Use `--user-dir DIR`, `--extensions-dir DIR`, or `--codium-bin FILE` (or `CODIUM_BIN`) to select different locations. This script does not install, remove, or update the application itself.
+On Apple Silicon macOS, `install` accepts an arm64 VSCodium ZIP and defaults to `/Applications/VSCodium.app`; use `--path APP` to select a different application bundle. `install --force` keeps the previous application as a sibling backup. `upgrade` selects the latest stable arm64 ZIP, verifies its SHA-256, version, and architecture, and retains the old application as a backup. `upgrade --check` only checks for an update. `remove` moves the app to a restorable sibling backup. Close VSCodium before replacing or removing its app bundle. A sibling `codium-portable-data` directory is preserved.
+
+By default, macOS `local sync` copies settings and keybindings into `~/Library/Application Support/VSCodium/User/`, and `repo sync` copies them back into the repository. Differing destination files and symbolic links are backed up in a unique temporary directory before replacement; matching files are left untouched. Add `--link` to a local settings or keybindings sync to use symbolic links instead of copies. These links share changes with the repository and depend on its location. The shared configuration is otherwise copied unchanged, including its Linux-specific paths and literal keyboard modifiers.
+
+Extension sync installs missing IDs from `config/extensions.txt`, keeps additional extensions, and verifies the result. Extensions explicitly reported as absent from the gallery are skipped; other failures produce a nonzero exit status after the remaining IDs are attempted. Export replaces the repository list, including with an empty list when none are installed. `update extensions` checks Open VSX for `darwin-arm64` or universal packages, validates each VSIX, and restores the previous extension files and index if installation fails; `--check` reports available updates without installing them. Use `--user-dir DIR`, `--extensions-dir DIR`, or `--codium-bin FILE` (or `CODIUM_BIN`) to select different locations. The script detects `codium-portable-data` next to the selected app and uses its settings and extensions; VSCodium itself overrides a custom extension directory in portable mode. Application installation, upgrades, and extension updates require Python 3 in addition to the standard macOS command-line tools. Run `bash tests/mac-vscodium.sh` on Apple Silicon macOS to exercise these operations with isolated fixtures.
 
 Windows usage (PowerShell 5.1 or newer):
 
@@ -81,8 +94,8 @@ Windows extension synchronization retains additional local extensions, leaves al
 
 CLI lookup and portable-directory detection are shared with extension synchronization and updates. Use `-CodiumBin 'C:\path\to\VSCodium\bin\codium.cmd'` to select an installation, `-UserDir DIR` for a settings directory, or `-ExtensionsDir DIR` for an extension directory. `-WhatIf` previews changes without writing files or installing extensions.
 
-The supplied settings disable automatic extension updates (`extensions.autoUpdate: "off"`, `extensions.autoCheckUpdates: false`). Run `update extensions` on Unix or `update extension` on Windows to update manually. Both platforms compare actual installed versions, validate VSIX identity, verify the installed version, and restore previous extension files and the index if installation fails. Incompatible versions are skipped. Unavailable extensions are reported while the remaining entries are checked, with exit code 1 when any are unavailable. Windows also continues past other per-extension failures; Linux stops if installation fails. Updates never downgrade installed versions. Reload VSCodium after updating.
+The supplied settings disable automatic extension updates (`extensions.autoUpdate: "off"`, `extensions.autoCheckUpdates: false`). Run `update extensions` on Unix or macOS, or `update extension` on Windows, to update manually. All three compare actual installed versions, validate VSIX identity, verify the installed version, and restore previous extension files and the index if installation fails. Incompatible versions are skipped. Unavailable extensions are reported while the remaining entries are checked, with exit code 1 when any are unavailable. Windows and macOS also continue past other per-extension failures; Linux stops if installation fails. Updates never downgrade installed versions. Reload VSCodium after updating.
 
 The Windows updater selects `win32-x64`, `win32-arm64`, or `win32-ia32` packages according to VSCodium's architecture, falling back to universal packages when the requested platform is absent. It also validates the VSIX target platform. Portable installations use `data/extensions`; standard installations use `~/.vscode-oss/extensions` or `VSCODE_EXTENSIONS`.
 
-`config/extensions.txt` is the source of truth. The Linux updater reconciles `config/extensions.json` with that list, preserving known URLs and versions, removing deleted IDs, and adding new IDs; `--check` leaves it untouched. The Windows updater leaves the shared Linux version manifest untouched.
+`config/extensions.txt` is the source of truth. The Linux updater reconciles `config/extensions.json` with that list, preserving known URLs and versions, removing deleted IDs, and adding new IDs; `--check` leaves it untouched. The Windows and macOS updaters leave the shared Linux version manifest untouched.
