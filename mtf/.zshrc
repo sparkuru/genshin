@@ -1558,10 +1558,10 @@ alias reg="grep -ir --color=always"
     # grep with full word match: `reg -w 'a_single_word'`
     # grep without binary file: `reg -I 'pattern'`
 
-alias size="du -abh --time -d 1 2>/dev/null"
-alias ssize="du -abh --time -d 1 2>/dev/null | sort -h"
-    # exclude file size under 1G: `size -t 1G`;
-    # exclude reg files: `size --exclude=*backups*`;
+alias size="du $(if [ "$(uname -s)" = Darwin ]; then printf '%s' '-Hh'; else printf '%s' '-abh --time'; fi) -d 1 2>/dev/null"
+    # alias size="du -abh --time -d 1 2>/dev/null"
+    # exclude file size under 1G (GNU): `size -t 1G`;
+    # exclude reg files: `size --exclude=*backups*` (GNU), `size -I '*backups*'` (macOS);
     # sort by size: `size | sort -h`
 
 alias rcp="rsync -avz --progress"

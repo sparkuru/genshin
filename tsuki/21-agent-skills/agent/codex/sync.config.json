@@ -3,7 +3,15 @@
     "personality": "pragmatic",
     "approvals_reviewer": "auto_review",
     "approval_policy": "on-request",
-    "default_permissions": ":workspace",
+    "default_permissions": "workspace_network",
+    "permissions": {
+      "workspace_network": {
+        "extends": ":workspace",
+        "network": {
+          "enabled": true
+        }
+      }
+    },
     "tui": {
       "auto_recap": false,
       "screen_reader_detection_done": true,
