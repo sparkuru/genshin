@@ -8,7 +8,7 @@ Sub-commands:
 - datamasking / dm    : Mask sensitive strings in markdown files using Faker, with undo support.
 - tableformat / tf    : Unflatten Word-pasted tables (restore merged-cell hierarchy).
 - mermaid / mm        : Render Mermaid diagrams to an image.
-- render              : Render Markdown to the terminal with Rich.
+- render / r / show   : Render Markdown to the terminal with Rich.
 """
 
 import argparse
@@ -223,7 +223,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "- datamasking / dm  : Mask sensitive strings in markdown files using Faker or reversible markers.\n"
             "- tableformat / tf  : Unflatten Word-pasted tables (restore merged-cell hierarchy).\n"
             "- mermaid / mm      : Render Mermaid diagrams to an image.\n"
-            "- render            : Render Markdown to the terminal with Rich."
+            "- render / r / show : Render Markdown to the terminal with Rich."
         ),
         formatter_class=ColoredHelpFormatter,
         epilog=_build_main_epilog(script_name),
@@ -451,6 +451,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     render_parser = subparsers.add_parser(
         "render",
+        aliases=["r", "show"],
         help="Render Markdown to the terminal with Rich",
         formatter_class=ColoredHelpFormatter,
         description="Render a UTF-8 Markdown file to the terminal with Rich.",
@@ -462,7 +463,11 @@ def _build_parser() -> argparse.ArgumentParser:
                     CLIStyle.COLORS["EXAMPLE"],
                 ),
                 CLIStyle.color(
-                    f"  cat file.md | {script_name} render -",
+                    f"  {script_name} r /path/to/file.md",
+                    CLIStyle.COLORS["EXAMPLE"],
+                ),
+                CLIStyle.color(
+                    f"  cat file.md | {script_name} show -",
                     CLIStyle.COLORS["EXAMPLE"],
                 ),
                 "",
@@ -1755,7 +1760,7 @@ def main() -> int:
             return _run_tableformat(args)
         if args.command in ("mermaid", "mm"):
             return _run_mermaid(args)
-        if args.command == "render":
+        if args.command in ("render", "r", "show"):
             return _run_render(args)
         CLIStyle.print(
             f"[ERROR] Unknown command: {args.command}", CLIStyle.COLORS["ERROR"]
