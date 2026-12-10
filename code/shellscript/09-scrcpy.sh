@@ -21,7 +21,7 @@ readonly -a DEVICE_PROFILES=(
 usage() {
 	printf 'Usage: %s [IP_ADDRESS[:PORT]]\n' "$SCRIPT_NAME" >&2
 	printf '       %s --show [IP_ADDRESS[:PORT]]\n' "$SCRIPT_NAME" >&2
-	printf 'An existing ADB device is used; IP_ADDRESS[:PORT] is required when none is connected.\n' >&2
+	printf 'Choose an available ADB device when several are connected, or supply an IP address.\n' >&2
 	printf '  --show  print all parameters and resolved configuration without launching scrcpy.\n' >&2
 }
 
@@ -68,21 +68,55 @@ find_device_profile() {
 	return 1
 }
 
-find_connected_device() {
-	local serial state
+select_connected_device() {
+	local adb_output serial state details selection index device_count=0
+	local -a serials=() descriptions=()
 
-	while read -r serial state _; do
+	if ! adb_output=$(adb devices -l); then
+		printf 'Error: failed to list ADB devices.\n' >&2
+		return 2
+	fi
+
+	while read -r serial state details; do
 		if [[ "$state" == "device" ]]; then
-			printf '%s\n' "$serial"
-			return 0
+			serials+=("$serial")
+			descriptions+=("$serial $state${details:+ $details}")
+			device_count=$((device_count + 1))
 		fi
-	done < <(adb devices)
+	done <<<"$adb_output"
 
-	return 1
+	if ((device_count == 0)); then
+		return 1
+	fi
+	if ((device_count == 1)); then
+		printf '%s\n' "${serials[0]}"
+		return 0
+	fi
+
+	printf 'Available ADB devices:\n' >&2
+	for index in "${!serials[@]}"; do
+		printf '  %d) %s\n' "$((index + 1))" "${descriptions[index]}" >&2
+	done
+
+	while :; do
+		printf 'Select a device [1-%d]: ' "$device_count" >&2
+		if ! IFS= read -r selection; then
+			printf '\nError: device selection cancelled.\n' >&2
+			return 2
+		fi
+
+		for index in "${!serials[@]}"; do
+			if [[ "$selection" == "$((index + 1))" ]]; then
+				printf '%s\n' "${serials[index]}"
+				return 0
+			fi
+		done
+		printf 'Invalid selection. Enter a device number.\n' >&2
+	done
 }
 
 main() {
-	local device connected_device device_identifier profile_config window_width window_height keyboard_mode show_mode=0 device_arg=""
+	local device connected_device selection_status device_identifier profile_config window_width window_height keyboard_mode show_mode=0 device_arg=""
 
 	for arg in "$@"; do
 		case "$arg" in
@@ -103,7 +137,7 @@ main() {
 	done
 
 	require_command adb
-	if (( !show_mode )); then
+	if ((!show_mode)); then
 		require_command scrcpy
 	fi
 
@@ -115,7 +149,7 @@ main() {
 		*) device="$device:$DEFAULT_PORT" ;;
 		esac
 
-		if (( show_mode )); then
+		if ((show_mode)); then
 			printf 'Using supplied IP address: %s\n' "$device"
 		else
 			if ! adb connect "$device"; then
@@ -123,15 +157,19 @@ main() {
 			fi
 			printf 'Using supplied IP address: %s\n' "$device"
 		fi
-	elif connected_device=$(find_connected_device); then
+	elif connected_device=$(select_connected_device); then
 		device=$connected_device
 		printf 'Using connected device: %s\n' "$device"
 	else
-		if (( show_mode )); then
+		selection_status=$?
+		if ((selection_status != 1)); then
+			return 1
+		fi
+		if ((show_mode)); then
 			device="<none>"
-			printf 'No connected ADB device found.\n'
+			printf 'No available ADB device found.\n'
 		else
-			die "no connected ADB device found; provide an IP address"
+			die "no available ADB device found; connect or authorize a device, or provide an IP address"
 		fi
 	fi
 
@@ -154,7 +192,7 @@ main() {
 		fi
 	fi
 
-	if (( show_mode )); then
+	if ((show_mode)); then
 		printf '\n========== All Parameters ==========\n'
 		printf 'DEFAULT_PORT=%s\n' "$DEFAULT_PORT"
 		printf 'DEFAULT_WINDOW_WIDTH=%s\n' "$DEFAULT_WINDOW_WIDTH"

@@ -1456,9 +1456,8 @@ case $os_type in
             "$HOME/Library/Python/$python_base_version/bin"
             "/usr/lib/nodejs/bin"
 
-            "/opt/homebrew/bin"
-            "/opt/homebrew/opt/make/libexec/gnubin"
-            "/opt/metasploit-framework/bin"
+            "/opt/local/sbin"
+            "/opt/local/bin"
 
             "$export_path"
         )

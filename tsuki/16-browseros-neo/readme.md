@@ -18,4 +18,4 @@ The proxy passes desktop, input-method, and locale environment variables through
 
 ## Docker Compose
 
-For a headless PVE or Linux deployment, see the [Docker Compose guide](docker/readme.md).
+For a headless Linux deployment, see the [Docker Compose guide](docker/readme.md).

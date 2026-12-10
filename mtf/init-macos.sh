@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+# 我测死严格限制侧载、并做计划性报废的厂商的 🐴
+
 set -Eeuo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
@@ -16,7 +18,9 @@ Usage: $SCRIPT_NAME [options]
 Options:
   -h, --help   show this help message
   --force      overwrite existing files and configuration
-  --proxy URL  use this proxy for downloads and PlugInstall
+  --proxy URL  use this proxy for user downloads and PlugInstall
+
+MacPorts must be installed before running this script.
 USAGE
 }
 
@@ -123,26 +127,6 @@ _curl() {
 	install -m 0644 "$tmp_file" "$target"
 }
 
-ensure_symlink() {
-	local target="$1"
-	local link_path="$2"
-
-	if [[ -L "$link_path" && "$(readlink "$link_path")" == "$target" ]]; then
-		log_info "skip existing symlink: $link_path"
-		return 0
-	fi
-
-	if [[ -e "$link_path" || -L "$link_path" ]]; then
-		[[ "$FORCE" -eq 1 ]] || die "existing path will not be replaced: $link_path (use --force)"
-		[[ -d "$link_path" && ! -L "$link_path" ]] && die "refuse to replace directory: $link_path"
-		log_warn "replace existing path with symlink: $link_path"
-		sudo rm -f -- "$link_path"
-	fi
-
-	sudo mkdir -p "$(dirname "$link_path")"
-	sudo ln -s "$target" "$link_path"
-}
-
 git_config_set() {
 	local key="$1"
 	local value="$2"
@@ -207,11 +191,28 @@ run_vim_install() {
 }
 
 main() {
+	local port_path port_bin_dir darwin_release darwin_major
+
 	parse_args "$@"
 	[[ -n "${HOME:-}" ]] || die "HOME is not set"
 	configure_proxy
 
-	require_command brew
+	require_command uname
+	[[ "$(uname -s)" == Darwin ]] || die "this script requires macOS"
+	darwin_release="$(uname -r)"
+	darwin_major="${darwin_release%%.*}"
+	[[ "$darwin_major" =~ ^[0-9]+$ ]] || die "cannot determine the macOS version"
+
+	if command -v port >/dev/null 2>&1; then
+		port_path="$(command -v port)"
+	elif [[ -x /opt/local/bin/port ]]; then
+		port_path=/opt/local/bin/port
+	else
+		die "MacPorts not found; install it from https://www.macports.org/install.php"
+	fi
+	port_bin_dir="$(dirname "$port_path")"
+	export PATH="$port_bin_dir:$port_bin_dir/../sbin:$PATH"
+
 	require_command curl
 	require_command git
 	require_command mktemp
@@ -222,22 +223,50 @@ main() {
 	trap cleanup EXIT
 
 	local to_install_list=(
-		curl net-tools openvpn rsync proxychains-ng jq tcp-traceroute iproute2mac
-		gnupg2 binutils file fd btop tmux strace coreutils
-		scons squashfs subversion swig texinfo upx unzip 7z-zip git
-		python qemu fzf ripgrep vim
-		docker docker-compose colima
-		ghidra rizin radare2 patchelf
-		nmap hydra john telnet scroll-reverser android-platform-tools
-		tree glow pidof node openjdk wireguard-tools
+		curl openvpn2 rsync proxychains-ng jq tcptraceroute iproute2mac
+		gnupg2 binutils file fd btop tmux coreutils
+		scons squashfs-tools subversion swig texinfo upx unzip 7zip git
+		python314 py314-pip qemu fzf ripgrep vim
+		docker docker-compose-plugin colima
+		rizin radare2 patchelf
+		nmap hydra john inetutils android-platform-tools
+		tree glow pidof wireguard-tools
 	)
 
-	brew install "${to_install_list[@]}"
-	require_command pip
+	log_warn "net-tools is unavailable in MacPorts; macOS provides ifconfig, netstat, arp and route"
+	log_warn "strace is unavailable on macOS; see dtruss(1) for the system tracing tool"
+	log_warn "install Scroll Reverser separately from https://pilotmoon.com/scrollreverser/"
+	log_info "MacPorts provides OpenVPN as openvpn2, telnet as gtelnet, and Compose as docker compose"
+	if [[ -n "$PROXY_URL" ]]; then
+		log_warn "MacPorts runs under sudo; configure its proxy separately if sudo removes proxy settings"
+	fi
 
-	ensure_symlink \
-		/opt/homebrew/opt/openjdk/libexec/openjdk.jdk \
-		/Library/Java/JavaVirtualMachines/openjdk.jdk
+	if ((darwin_major >= 22)); then
+		to_install_list+=(nodejs24 npm12)
+	elif ((darwin_major != 11)); then
+		log_warn "Node.js 24 requires macOS 13 or newer; installing nodejs22 and npm10"
+		to_install_list+=(nodejs22 npm10)
+	else
+		log_warn "install a Node.js version compatible with this macOS release separately"
+	fi
+
+	if ((darwin_major >= 20)); then
+		to_install_list+=(openjdk25-temurin)
+	else
+		log_warn "OpenJDK 25 requires macOS 11 or newer; install a compatible JDK separately"
+	fi
+
+	sudo "$port_path" install "${to_install_list[@]}"
+	[[ -x "$port_bin_dir/python3.14" ]] || die "MacPorts Python 3.14 not found in $port_bin_dir"
+
+	if ((darwin_major >= 20)); then
+		log_info "Installing Ghidra may require a full Xcode installation to build its OpenJDK dependency"
+		if ! sudo "$port_path" install ghidra; then
+			log_warn "Ghidra installation failed; check MacPorts output and retry with sudo port install ghidra"
+		fi
+	else
+		log_warn "Ghidra requires OpenJDK 25; install a compatible version separately"
+	fi
 
 	git_config_set init.defaultbranch main
 	git_config_set core.editor vim
@@ -249,7 +278,8 @@ main() {
 	git_config_set core.excludesfile "$HOME/.gitignore_global"
 
 	write_pip_config "$HOME"
-	pip install \
+	log_info "Python packages use python3.14; existing Python and pip selections remain unchanged"
+	"$port_bin_dir/python3.14" -m pip install \
 		setuptools setuptools_rust datetime argparse ipython getpass4 \
 		colorama cryptography ifaddr virtualenv ropgadget pwntools shodan \
 		ollama readchar rich watchdog psutil faker python-docx toml
