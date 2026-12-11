@@ -61,7 +61,7 @@ access:
     3. native fn hook
     4. 修改 libc 函数实现
     5. 厂商的 .so 和独立 native daemon 分析
-6. magisk
+6. Magisk
     1. magisk 模块的结构、开发
     2. systemless overlay
     3. resetprop
@@ -70,3 +70,32 @@ access:
     6. 模块禁用
     7. 救砖
 
+## route
+
+Magisk, KernelSU 提供 root 能力:
+- magisk 修补 boot.img, 加入 root
+- kernelSU 直接修改内核, 加入 root
+
+Zygisk, Riru 可用于进程注入, 
+  类似 frida, 提供一个将自己写的模块能够注入到进程的路径
+- Zygisk, 支持到最新的 API, 支持 Android 8.1+
+- Riru, 比较早期的实现了: API 26, Android 8
+
+Xposed, EdXposed, LSPosed 属于 Hook 框架
+  即: 模块代码 <-> Hook 框架 <-> Zygisk/Riru <-> 应用
+  这里还涉及到 ART 运行时 (Android Runtime), 
+  在 Android 下 java/kotlin 代码编写的 apk 
+  会被编译成 DEX 字节码, 
+  由 ART 运行时运行
+- Xposed, 最早的 hook 实现
+- LSPlant, ART Hook 框架
+- LSPosed, 基于 LSPlant, 兼容 Xposed 模块的另一套实现
+- Vector, LSPosed 的分支, 现在比较主流的方向
+
+一个比较典型的路径是:
+  Magisk 修补 boot, 提供 root
+  -> Zygisk 利用 root, 提供了进程注入能力
+  -> 使用 Vector 作为进程注入的 hook 框架运行时
+  -> mikufans 编写 hook 代码
+  -> hook bilibili 应用一些功能
+  
