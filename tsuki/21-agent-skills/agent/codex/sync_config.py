@@ -264,6 +264,38 @@ def _preserve_additions(
     return before, after, _merge(preserved, tomllib.loads("".join(additions)))
 
 
+def _drop_owned(text: str, owned: set[KeyPath], newline: str) -> str:
+    """Remove settings the managed block owns from the surrounding text."""
+    kept: list[str] = []
+    table: KeyPath = ()
+    skip_table = False
+    for statement, data in _statements(text):
+        significant = statement.lstrip(" \t")
+        if significant.startswith("["):
+            table = _header_path(data)
+            skip_table = any(_starts_with(table, key) for key in owned)
+            if not skip_table:
+                kept.append(statement)
+        elif skip_table:
+            continue
+        elif match := ASSIGNMENT.match(statement):
+            local = _header_path(tomllib.loads(match["key"] + " = {}"))
+            path = (*table, *local)
+            if any(_starts_with(path, key) for key in owned):
+                continue
+            if any(_starts_with(key, path) for key in owned):
+                kept.extend(
+                    _row(key[len(table) :] if table else key, value, newline)
+                    for key, value in _leaves(data, table)
+                    if not any(_overlap(key, managed) for managed in owned)
+                )
+                continue
+            kept.append(statement)
+        else:
+            kept.append(statement)
+    return "".join(kept)
+
+
 def _render(
     source: str | None,
     defaults: dict,
@@ -302,6 +334,8 @@ def _render(
         before, after, preserved = _preserve_additions(
             before, body, after, owned | retired_paths, newline
         )
+        before = _drop_owned(before, owned, newline)
+        after = _drop_owned(after, owned, newline)
         if any(key in preserved for key in retired):
             raise ValueError(
                 "A retired configuration key remains outside the managed block"
