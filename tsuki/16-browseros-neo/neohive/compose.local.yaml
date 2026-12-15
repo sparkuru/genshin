@@ -1,0 +1,8 @@
+# Keep all native Neo and management ports inside the Compose network.
+services:
+  neohive:
+    network_mode: !reset null
+    environment:
+      NEOHIVE_GATEWAY_LISTEN: 0.0.0.0
+    ports:
+      - "${NEOHIVE_BIND:-127.0.0.1}:${NEOHIVE_PORT:-${NEOHIVE_NOVNC_PORT:-7889}}:${NEOHIVE_PORT:-${NEOHIVE_NOVNC_PORT:-7889}}"

@@ -2,6 +2,7 @@ services:
   neo:
     image: ghcr.io/browseros-ai/neo:latest
     hostname: neo
+    entrypoint: ["/usr/bin/tini", "--", "/bin/bash", "/etc/neo/desktop.sh"]
     shm_size: 1g
     stop_grace_period: 20s
     restart: unless-stopped
@@ -10,9 +11,11 @@ services:
     volumes:
       - ./data:/data
       - ./config/neo.toml:/etc/neo/neo.toml:ro
+      - ./config/desktop.sh:/etc/neo/desktop.sh:ro
     environment:
       PUID: "1000"
       PGID: "1000"
+      NEO_DISABLE_BROWSEROS_EXTENSIONS: "false"
       NEO_ARGS: "--no-proxy-server"
 
   mcp:

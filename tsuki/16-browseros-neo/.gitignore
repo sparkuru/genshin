@@ -1,0 +1,10 @@
+# Managed desktop installation and browser profile
+/local/*.AppImage
+/local/.browseros-neo*/
+/local/.browseros-neo-*
+/local/browseros-neo
+
+# Private environment overrides
+.env
+.env.*
+!.env.example

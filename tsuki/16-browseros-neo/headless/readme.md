@@ -7,9 +7,10 @@ use noVNC to offer the browseros-neo;
 all services in docker compose, require dirs mount only.
 
 ```text
-docker/
+headless/
 ├── compose.yaml
 ├── config/
+│   ├── desktop.sh
 │   ├── neo.toml
 │   └── mcp-nginx.conf
 └── data/                 # mount to Neo:/data, include browseros-neo's profile, cookie, downloads and agent records, it might contain login tokens.
@@ -24,6 +25,13 @@ docker compose ps
 
 noVNC: `http://HOST_IP:6080`, for human.
 MCP: `http://HOST_IP:9010/mcp`
+
+## Browser interface
+
+The noVNC desktop keeps BrowserOS extensions and the full browser controls.
+`config/desktop.sh` skips the minimal UI settings in the upstream entrypoint.
+Keep this file alongside `neo.toml` when deploying. After an image upgrade,
+check the toolbar, new tab page, bookmark bar settings and window buttons.
 
 ## agents' registration
 

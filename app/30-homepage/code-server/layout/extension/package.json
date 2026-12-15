@@ -1,0 +1,1 @@
+{"name": "config-layout", "publisher": "local", "version": "1.0.0", "engines": {"vscode": "^1.90.0"}, "activationEvents": ["onStartupFinished"], "main": "./extension.js", "capabilities": {"untrustedWorkspaces": {"supported": true}}}

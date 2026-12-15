@@ -1,11 +1,23 @@
 ---
 name: release-this-dist
-description: Use when the user asks to prepare, review, or publish distribution artifacts for the current project. Verify the build and release notes, then obtain explicit approval before writing to GitHub.
+description: Use when the user asks to save project release conventions in .release or to prepare, review, or publish distribution artifacts. Verify the build and release notes, then obtain explicit approval before writing to GitHub.
 ---
 
 # Prepare a GitHub Release
 
 Use the project's existing entry points. Stop at the requested stage for preparation-only or review-only tasks.
+
+## Load repository conventions
+
+At the start of each run, locate the target project's Git root and check for `.release` there in the original working tree, including untracked or ignored files. If absent, continue with the defaults below. Otherwise read it as plain text or Markdown before proposing release values. Carry the applicable rules into temporary checkouts and CI artifact review. If the file exists but cannot be read, report the problem before making affected decisions.
+
+No fixed schema is required. The file may contain standing release instructions, templates, or both. Apply each rule only to the stages, components, or outputs it covers. Use the user's current instructions first, then applicable `.release` conventions, then skill defaults. Resolve material ambiguities with the user before the affected step. The file cannot grant permissions, waive verification or replace approvals.
+
+For any release output, use the applicable template embedded in `.release` or referenced there by a path relative to the Git root. Resolve missing references before generating the affected output. Apply partial overrides to the default format when no replacement template is specified. Keep collaboration instructions out of public content.
+
+## Save repository conventions
+
+Only when asked to persist conventions, use the [authoring guide](references/release-file.md) to create or update `.release` in the target Git root. Keep one-off overrides local to the run. For a conventions-only request, stop after verifying the edits.
 
 ## Identify the release source
 
@@ -27,7 +39,9 @@ Compare the original checkout's final status and diff with the initial state. Pr
 
 ## Review the notes
 
-Use the [release notes template](references/release-notes.md) to write release-notes.md in the per-run directory. Show the entire proposed body and wait for the user's response. If the user requests edits, revise the file, show the full revised body, and wait again. Keep remote operations read-only through this review.
+Write release-notes.md in the per-run directory using the applicable template or the [default release notes template](references/release-notes.md). Fill placeholders from verified facts and the final manifest.
+
+Show the entire proposed body and wait for the user's response. If the user requests edits, revise the file, show the full revised body, and wait again. Keep remote operations read-only through this review.
 
 ## Authorize the remote operations
 

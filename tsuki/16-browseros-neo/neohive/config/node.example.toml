@@ -1,0 +1,47 @@
+# neohive node configuration example. deploy.sh copies this to node.toml.
+# Environment variables NEOHIVE_* override the matching values.
+
+[node]
+name = "neohive"
+data_dir = "/data/node"
+peer_host = "0.0.0.0"
+peer_port = 7889
+admin_host = "127.0.0.1"
+admin_port = 18080
+local_host = "127.0.0.1"
+local_port = 18081
+novnc_port = 7889
+# htpasswd_path = "/run/neohive/htpasswd"
+
+[neo]
+# If NEO_MCP_PORT changes in .env, update both URLs here.
+mcp_url = "http://127.0.0.1:9010/mcp"
+ready_url = "http://127.0.0.1:9010/system/ready"
+
+[vnc]
+username = "neohive"
+upstream = "http://127.0.0.1:6080"
+
+[discovery]
+enabled = true
+# interfaces = ["eth0"]  # empty means all interfaces
+ttl_seconds = 90
+status_interval_seconds = 30
+status_jitter_seconds = 5
+status_expiry_seconds = 90
+# Cross-subnet or VPN peers must be reachable and are still paired first.
+# manual_peers = [
+#   { address = "192.168.1.50", port = 7889, name = "desk" },
+# ]
+
+[routing]
+# remote_then_local | local_only | remote_only
+prefer = "remote_then_local"
+# Tags this node's Neo can satisfy, e.g. ["profile:work"].
+labels = []
+active_check = true
+
+[security]
+pairing_code_ttl_seconds = 300
+connection_ttl_seconds = 3600
+peer_request_timeout_seconds = 15

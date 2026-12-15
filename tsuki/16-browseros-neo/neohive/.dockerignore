@@ -1,0 +1,23 @@
+data
+.env
+.deploy-initialized
+app/.venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+.git
+
+.rollback*/
+
+# Local references and files outside the image
+docs/
+tests/
+config/
+.agents/
+.aws/
+.codex/
+
+*.pem
+*.key
+.env.*

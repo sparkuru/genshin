@@ -1,0 +1,1 @@
+"""neohive node package."""
