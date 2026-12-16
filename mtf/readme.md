@@ -62,3 +62,38 @@ USERNAME="wkyuu"
 - 参考 `https://github.com/sparkuru/genshin/blob/main/mtf/unix-install-vim.sh`，配置好 vim
 - 安装 docker（以及 docker compose）
 ```
+
+## enable openssh server
+
+refer to [OpenSSH for Windows](https://learn.microsoft.com/zh-cn/windows-server/administration/openssh/openssh_install_firstuse?tabs=powershell&pivots=windows-11)
+
+Run PowerShell as administrator.
+
+```powershell
+Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+Set-Service sshd -StartupType Automatic
+Start-Service sshd
+```
+
+## allow pubkey login only
+
+Append the contents of `~/.ssh/id_rsa.pub` to the Windows account's key file.
+
+- Administrators (shared) — `C:\ProgramData\ssh\administrators_authorized_keys` (SYSTEM and Administrators only)
+- Standard users — `%USERPROFILE%\.ssh\authorized_keys`
+
+Verify key login first. 
+
+In `C:\ProgramData\ssh\sshd_config`, set these options before the first `Match` block.
+
+```sshconfig
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+```
+
+```powershell
+sshd.exe -t
+if ($LASTEXITCODE -eq 0) { Restart-Service sshd }
+```
