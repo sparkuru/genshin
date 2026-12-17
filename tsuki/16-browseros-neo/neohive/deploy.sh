@@ -50,13 +50,14 @@ No command starts (or reuses) the single neohive service.
   token revoke <token-id>
   client-config [codex|https] print JSON or Codex TOML for this directory
   mcp                   start stdio MCP with a supplied or single-use token
-  build                 rebuild the image and start the service
+  build                 build the image only
+  start                 start or update the service
   identity              print this node's id and TLS fingerprint
   stop                  stop the container
   down                  remove the container (keeps ./data)
   --help                this message
 
-The first run creates .env and config/node.toml from their examples, builds the
+The first start creates .env and config/node.toml from their examples, builds the
 container, and prompts for an administrator token in a terminal.
 Unattended deployments generate a random administrator token. Re-running never
 overwrites node identity, pairing, tokens or browser data.
@@ -81,11 +82,15 @@ require_container() {
     container_exists || die "the neohive container is not running; run ./deploy.sh first"
 }
 
-ensure_files() {
+ensure_env() {
     if [ ! -f .env ]; then
         cp .env.example .env
         info "created .env from .env.example"
     fi
+}
+
+ensure_files() {
+    ensure_env
     if [ ! -f config/node.toml ]; then
         cp config/node.example.toml config/node.toml
         info "created config/node.toml from config/node.example.toml"
@@ -126,6 +131,20 @@ node_cli() {
     docker compose exec -T "$SERVICE" "$CONTAINER_PYTHON" -m "$CLI_MODULE" "$@"
 }
 
+build_image() {
+    if docker buildx version >/dev/null 2>&1; then
+        docker compose build "$SERVICE"
+    else
+        local image
+        image=$(docker compose config --images "$SERVICE")
+        local args=()
+        if [[ -n "${NEO_IMAGE:-}" ]]; then
+            args+=(--build-arg "NEO_IMAGE=$NEO_IMAGE")
+        fi
+        DOCKER_BUILDKIT=0 docker build -t "$image" "${args[@]}" .
+    fi
+}
+
 start() {
     require_docker
     ensure_files
@@ -138,8 +157,8 @@ start() {
     fi
     local image="${NEOHIVE_IMAGE:-neohive:local}" admin_init
     admin_init=$(docker image inspect --format '{{index .Config.Labels "neohive.admin-init"}}' "$image" 2>/dev/null || true)
-    if [[ "${1:-}" == build || "$admin_init" != 1 ]]; then
-        docker compose build "$SERVICE"
+    if [[ "$admin_init" != 1 ]]; then
+        build_image
     fi
     if [ -t 0 ] && [ -t 1 ] && ! container_exists; then
         docker compose run --rm --no-deps --entrypoint "$CONTAINER_PYTHON" \
@@ -284,7 +303,13 @@ cmd_down() {
 main() {
     local command=${1:-start}
     case "$command" in
-        start|build) start "$command" ;;
+        start) start ;;
+        build)
+            require_docker
+            ensure_env
+            load_env
+            build_image
+            ;;
         status) cmd_status ;;
         logs) cmd_logs ;;
         setup-code) node_cli setup-code ;;

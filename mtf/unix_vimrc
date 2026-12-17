@@ -216,6 +216,79 @@ nnoremap <silent> <leader>r :History/<CR>
 set grepprg=rg\ --vimgrep\ --smart-case\ --follow
 set grepformat=%f:%l:%c:%m
 
+" Terminals commonly send Alt+F as Escape followed by f.
+if !has('gui_running')
+  execute "set <M-f>=\<Esc>f"
+endif
+
+let s:prettier_extensions = {
+      \ 'json': 'json', 'jsonc': 'jsonc', 'javascript': 'js', 'javascriptreact': 'jsx',
+      \ 'typescript': 'ts', 'typescriptreact': 'tsx', 'html': 'html', 'css': 'css',
+      \ 'scss': 'scss', 'less': 'less', 'yaml': 'yaml', 'markdown': 'md', 'vue': 'vue',
+      \ }
+
+function! s:FormatBuffer() abort
+  let ext = get(s:prettier_extensions, &filetype, &filetype ==# 'python' ? 'py' : &filetype)
+  let filename = shellescape(empty(expand('%')) ? 'untitled.' . ext : expand('%:p'))
+  if &filetype ==# 'python'
+    let cmd = 'ruff format --stdin-filename ' . filename . ' -'
+  elseif has_key(s:prettier_extensions, &filetype)
+    let cmd = 'prettier --stdin-filepath ' . filename
+  elseif &filetype ==# 'c' || &filetype ==# 'cpp'
+    let cmd = 'clang-format --assume-filename=' . filename
+  elseif &filetype ==# 'sh'
+    let cmd = 'shfmt --filename ' . filename
+  elseif &filetype ==# 'xml'
+    let cmd = 'xmllint --nonet --format -'
+  else
+    return
+  endif
+  let tool = split(cmd)[0]
+  if !executable(tool)
+    echoerr tool . ' is missing from PATH'
+    return
+  endif
+  let errors = tempname()
+  try
+    let cmd .= ' 2>' . shellescape(errors)
+    let original = getline(1, '$')
+    let formatted = systemlist(cmd, original)
+    if v:shell_error
+      echoerr join(readfile(errors), "\n")
+      return
+    endif
+  finally
+    call delete(errors)
+  endtry
+  if empty(formatted)
+    let formatted = ['']
+  endif
+  if formatted ==# original
+    return
+  endif
+  let view = winsaveview()
+  try
+    call setline(1, formatted)
+    if len(formatted) < line('$')
+      undojoin
+      call deletebufline('%', len(formatted) + 1, '$')
+    endif
+  finally
+    call winrestview(view)
+  endtry
+endfunction
+
+function! s:MapFormat() abort
+  nnoremap <silent> <buffer> <M-f> :call <SID>FormatBuffer()<CR>
+  inoremap <silent> <buffer> <M-f> <C-O>:call <SID>FormatBuffer()<CR>
+  xnoremap <silent> <buffer> <M-f> :<C-U>call <SID>FormatBuffer()<CR>
+endfunction
+
+augroup buffer_format
+  autocmd!
+  execute 'autocmd FileType python,c,cpp,sh,xml,' . join(keys(s:prettier_extensions), ',') . ' call <SID>MapFormat()'
+augroup END
+
 augroup filetype_indentation
   autocmd!
   autocmd FileType python setlocal tabstop=4 shiftwidth=4 softtabstop=4 expandtab

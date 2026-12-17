@@ -13,20 +13,22 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NEOHIVE_NGINX_CONFIG=/run/neohive/nginx.conf \
     PATH=/opt/neohive/venv/bin:$PATH
 
-RUN apt-get update \
+RUN apt-get -o Acquire::Retries=3 update \
  && apt-get install -y --no-install-recommends \
       nginx python3 python3-venv iproute2 \
  && rm -rf /var/lib/apt/lists/*
 
 RUN python3 -m venv /opt/neohive/venv
-COPY app /opt/neohive/app
+COPY app/pyproject.toml app/uv.lock /opt/neohive/app/
 # Use the committed lock so a rebuild cannot pick up a different MCP SDK shape.
 RUN /opt/neohive/venv/bin/pip install --no-cache-dir uv==0.8.17 \
  && cd /opt/neohive/app \
  && /opt/neohive/venv/bin/uv export --frozen --no-dev --no-emit-project -o /tmp/neohive-requirements.txt \
  && /opt/neohive/venv/bin/pip install --no-cache-dir -r /tmp/neohive-requirements.txt \
- && /opt/neohive/venv/bin/pip install --no-cache-dir --no-deps . \
  && /opt/neohive/venv/bin/pip uninstall -y uv
+
+COPY app /opt/neohive/app
+RUN /opt/neohive/venv/bin/pip install --no-cache-dir --no-deps /opt/neohive/app
 
 COPY docker/nginx.conf /usr/share/neohive/nginx.conf.template
 COPY docker/entrypoint.sh /usr/local/bin/neohive-entrypoint

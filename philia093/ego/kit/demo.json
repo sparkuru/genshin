@@ -1,0 +1,27 @@
+[
+  {
+    "name": "debian",
+    "backend": "docker",
+    "image": "debian:bookworm-slim",
+    "files": [
+      "smoke.sh"
+    ],
+    "check": "sh smoke.sh"
+  },
+  {
+    "name": "alpine",
+    "backend": "docker",
+    "image": "alpine:3.23",
+    "files": [
+      "smoke.sh"
+    ],
+    "check": "sh smoke.sh"
+  },
+  {
+    "name": "quota",
+    "backend": "docker",
+    "image": "alpine:3.23",
+    "size": "1m",
+    "check": "if msg=$(dd if=/dev/zero of=large bs=1048576 count=2 2>&1); then exit 1; fi; echo \"$msg\" | grep -F \"No space left on device\""
+  }
+]

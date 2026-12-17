@@ -12,7 +12,7 @@
 
 首次在终端部署时，脚本会在启动网关前要求输入两次管理员令牌，输入不回显。建议用密码管理器为每个节点生成独立的 32 位随机字符串并保存。支持 24 到 256 位英文字母、数字和 `._~+/-`，请避开系统保留的 `nhweb_`、`nhsetup_`、`nha_`、`nhp_`、`nhc_`、`nhpair_` 前缀。通过 SSH 交互部署时请分配终端（`ssh -t`）。
 
-在管理台的“登录码或管理员令牌”框中输入该令牌。noVNC 密码和 Agent 令牌各自独立。无人值守部署或直接运行 Docker Compose 时自动生成管理员令牌。重复部署保留已有令牌。旧版升级先运行 `./deploy.sh build` 重建镜像。
+在管理台的“登录码或管理员令牌”框中输入该令牌。noVNC 密码和 Agent 令牌各自独立。无人值守部署或直接运行 Docker Compose 时自动生成管理员令牌。重复部署保留已有令牌。旧版升级先运行 `./deploy.sh build` 重建镜像，再运行 `./deploy.sh start` 应用更新。
 
 ```sh
 ./deploy.sh setup-code   # 获取临时登录码
@@ -87,11 +87,12 @@ NEOHIVE_TLS_NAMES=192.168.1.50,neo.example.lan
 ./deploy.sh logs
 ./deploy.sh novnc-password
 ./deploy.sh build
+./deploy.sh start
 ./deploy.sh stop
 ./deploy.sh down
 ```
 
-镜像不存在或不支持交互设置管理员令牌时自动构建，更新源代码后使用 build。已有部署从旧版升级时在 .env 设置 NEOHIVE_IMAGE=neohive:gateway，保留原有 data 和 config。旧 NEOHIVE_NOVNC_PORT 作为 NEOHIVE_PORT 的后备值。down 保留数据。移动目录前先停机，保留权限和所有者，避免同时运行相同节点身份的两个副本。
+镜像不存在或不支持交互设置管理员令牌时自动构建，更新源代码后依次运行 build 和 start。build 只构建镜像，不启动或替换容器。缺少 Buildx 时使用 Docker 传统构建器，需 Docker 仍支持该模式。首次构建需下载 APT 和 Python 依赖，默认保留上游软件源和 By-Hash 设置。仅修改应用代码时可复用锁定的依赖层。已有部署从旧版升级时在 .env 设置 NEOHIVE_IMAGE=neohive:gateway，保留原有 data 和 config。旧 NEOHIVE_NOVNC_PORT 作为 NEOHIVE_PORT 的后备值。down 保留数据。移动目录前先停机，保留权限和所有者，避免同时运行相同节点身份的两个副本。
 
 
 ## 目录导航

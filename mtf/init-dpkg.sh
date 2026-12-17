@@ -122,9 +122,9 @@ _curl /etc/ssh/sshd_config $GITHUB_URL_BASE/mtf/etc/sshd_config
 systemctl start ssh && systemctl enable ssh
 
 to_install_list=(
-	autoconf autopoint bison cmake gettext gperf help2man intltool libtool ninja-build scons texinfo uglifyjs clangd linux-headers-amd64
+	autoconf autopoint bison cmake gettext gperf help2man intltool libtool ninja-build scons texinfo uglifyjs clangd clang-format linux-headers-amd64
 	g++-multilib gcc-multilib gdb-multiarch gdbserver ccache module-assistant
-	libssl-dev libbz2-dev libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libreadline-dev libc6-dbg libxml2 libqt6help6 libguestfs-tools libyaml-cpp-dev libeigen3-dev libboost-all-dev libspdlog-dev libfmt-dev
+	libssl-dev libbz2-dev libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libreadline-dev libc6-dbg libxml2 libxml2-utils libqt6help6 libguestfs-tools libyaml-cpp-dev libeigen3-dev libboost-all-dev libspdlog-dev libfmt-dev
 	zsh git git-filter-repo gh asciidoc pandoc curl pkexec tree dkms aptitude
 	ack fd-find fzf ripgrep
 	glances iftop inotify-tools aria2 sshpass telnet network-manager-openvpn arch-install-scripts
@@ -269,6 +269,7 @@ EOF
 pip_to_install_list=(
 	datetime argparse colorama cryptography getpass4 rich bs4 readchar mmh3 toml
 	ipython
+	ruff
 	ifaddr
 	ropgadget pwntools frida-tools
 	scapy shodan
