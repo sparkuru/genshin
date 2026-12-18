@@ -1,0 +1,102 @@
+name: mattermost
+
+services:
+  https:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        printf '%s\n' "$$CADDYFILE" > /etc/caddy/Caddyfile
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    environment:
+      CADDYFILE: |
+        {
+          auto_https disable_redirects
+          skip_install_trust
+          default_sni ${MATTERMOST_HOST:-localhost}
+        }
+
+        https://${MATTERMOST_HOST:-localhost}:443 {
+          tls internal
+
+          reverse_proxy mattermost:8065
+        }
+
+        # Internal LLM gateway: injects a header that some OpenAI-compatible
+        # providers require and Mattermost AI services cannot set themselves.
+        # Not published; reachable only from the compose network.
+        http://:8081 {
+          reverse_proxy https://${LLM_PROXY_UPSTREAM:-opencode.ai} {
+            header_up Host ${LLM_PROXY_UPSTREAM:-opencode.ai}
+            header_up ${LLM_PROXY_HEADER_NAME:-x-opencode-session} "${LLM_PROXY_HEADER_VALUE:-ses_mattermost-agents}"
+          }
+        }
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      ALL_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      all_proxy: ""
+      NO_PROXY: "*"
+      no_proxy: "*"
+    ports:
+      - "${MATTERMOST_BIND_ADDRESS:-0.0.0.0}:${MATTERMOST_PORT:-8065}:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      mattermost:
+        condition: service_started
+    networks:
+      - edge
+      - internal
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mmuser}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-mattermost}
+    volumes:
+      - ./volumes/db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mmuser} -d ${POSTGRES_DB:-mattermost}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
+  mattermost:
+    image: mattermost/mattermost-team-edition:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ulimits:
+      nofile:
+        soft: 49152
+        hard: 49152
+    environment:
+      MM_SQLSETTINGS_DRIVERNAME: postgres
+      MM_SQLSETTINGS_DATASOURCE: "postgres://${POSTGRES_USER:-mmuser}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-mattermost}?sslmode=disable&connect_timeout=10"
+      MM_SERVICESETTINGS_SITEURL: "https://${MATTERMOST_HOST:-localhost}:${MATTERMOST_PORT:-8065}"
+    volumes:
+      - ./volumes/app/mattermost/config:/mattermost/config
+      - ./volumes/app/mattermost/data:/mattermost/data
+      - ./volumes/app/mattermost/logs:/mattermost/logs
+      - ./volumes/app/mattermost/plugins:/mattermost/plugins
+      - ./volumes/app/mattermost/client-plugins:/mattermost/client/plugins
+    networks:
+      - internal
+
+networks:
+  edge:
+  internal:
+    internal: true
+
+volumes:
+  caddy_data:
+  caddy_config:

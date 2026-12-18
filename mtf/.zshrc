@@ -686,6 +686,108 @@ tsh() {
     [[ ${#created_paths[@]} -gt 0 ]] && printf '%s\n' "${created_paths[@]}"
 }
 
+sshx() {
+    DESCRIPTION="create an ssh.json profile or connect to an SSH server"
+    emulate -L zsh
+    unsetopt xtrace
+    local action=$1 file=${2:-./ssh.json}
+    local usage="Usage: sshx </path/to/ssh.json> | sshx {create|connect} [/path/to/ssh.json]"
+
+    if [[ $# == 1 && $1 == *.json ]]; then
+        file=$1
+        action=connect
+    fi
+
+    if (( $# > 2 )); then
+        print -u2 -r -- "$usage"
+        return 1
+    fi
+
+    case "$action" in
+        create)
+            if [[ -e "$file" || -L "$file" ]]; then
+                print -u2 -r -- "File already exists: $file"
+                return 1
+            fi
+
+            (
+                umask 077
+                setopt noclobber
+                mkdir -p -- "${file:h}" || exit 1
+                printf '%s\n' '{' \
+                    '  "host": "",' \
+                    '  "port": 22,' \
+                    '  "user": "",' \
+                    '  "crendential": "",' \
+                    '  "pass": "",' \
+                    '  "jump": ""' '}' > "$file"
+            ) || return 1
+            print -r -- "${file:a}"
+            ;;
+        connect)
+            local cmd data key
+            local -a fields opts
+            for cmd in stat jq ssh; do
+                command -v "$cmd" >/dev/null || {
+                    print -u2 -- "Missing command: $cmd"
+                    return 1
+                }
+            done
+
+            if [[ ! -f "$file" || ! -r "$file" || ! -O "$file" || -L "$file" ||
+                  $(stat -c %a -- "$file") != [46]00 ]]; then
+                print -u2 -r -- "Expected a readable file owned by you (600 or 400): $file"
+                return 1
+            fi
+
+            data=$(jq -ers '
+                def field: type == "string" and length > 0 and (test("[\\r\\n\\x00]") | not);
+                select(length == 1) | .[0] |
+                select((.host | field) and (.user | field)
+                    and (has("crendential") == false or .crendential == "" or (.crendential | field))
+                    and ((.crendential | field) or (.pass | field))
+                    and (.port | type == "number" and floor == . and . >= 1 and . <= 65535)
+                    and (has("jump") == false or .jump == "" or (.jump | field))) |
+                .host, .port, .user, (.crendential // ""), (.jump // ""), (.pass // "")
+            ' < "$file") || {
+                print -u2 -r -- "Invalid SSH configuration: $file"
+                return 1
+            }
+
+            fields=("${(@f)data}")
+            opts=(-p "$fields[2]" -l "$fields[3]")
+            [[ -n "$fields[5]" ]] && opts+=(-J "$fields[5]")
+            key=$fields[4]
+            if [[ -n "$key" ]]; then
+                case "$key" in
+                    "~/"*) key="$HOME/${key#*/}" ;;
+                    /*) ;;
+                    *) key="${file:a:h}/$key" ;;
+                esac
+                if [[ ! -f "$key" || ! -r "$key" ]]; then
+                    print -u2 -r -- "Cannot read private key: $key"
+                    return 1
+                fi
+                ssh -i "$key" -o IdentitiesOnly=yes -o PreferredAuthentications=publickey "${opts[@]}" -- "$fields[1]"
+                return $?
+            fi
+
+            command -v sshpass >/dev/null || {
+                print -u2 -- "Missing command: sshpass"
+                return 1
+            }
+            SSHPASS="$fields[6]" sshpass -e ssh "${opts[@]}" -- "$fields[1]"
+            ;;
+        -h|--help)
+            print -r -- "$usage"
+            ;;
+        *)
+            print -u2 -r -- "$usage"
+            return 1
+            ;;
+    esac
+}
+
 clean_history() {
 	DESCRIPTION="clean zsh history"
     echo "" > ~/.zsh_history
