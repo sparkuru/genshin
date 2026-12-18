@@ -18,42 +18,25 @@ $GRADLEPATH = "$lang_base_path/java/gradle-8.7/bin"
 $MINGW64PATH = "$lang_base_path/mingw64/bin"
 $NODEJSPATH = "$lang_base_path/node"
 
-$env:PATH += ";" + `
-"$GRADLEPATH;" + `
-"$MINGW64PATH;" + `
-"$NODEJSPATH;"
-
-$env:PIP_DOWNLOAD_CACHE = "$lang_base_path/python/pip-cache"
+$env:PIP_CACHE_DIR = "$lang_base_path/python/pip-cache"
 
 ###################### bin ######################
+$PANDOCPATH = "$bin_base_path/pandoc"
 $BTOPPATH = "$bin_base_path/btop4win"
-$CURSOR_AGENT_PATH = "$bin_base_path/cursor-agent"
 $FDPATH = "$bin_base_path/fd"
 $FFMPEGPATH = "$bin_base_path/ffmpeg/bin"
 $FZFPATH = "$bin_base_path/fzf"
 $GITPATH = "$bin_base_path/git/cmd"
-$NMAPPATH = "$bin_base_path/nmap"
+$GITUSRPATH = "$bin_base_path/git/usr/bin"
+$GSUDOPATH = "$bin_base_path/gsudo"
 $RIPGREPPATH = "$bin_base_path/ripgrep"
 $SCRCPYPATH = "$bin_base_path/scrcpy"
 $TREEPATH = "$bin_base_path/tree/bin"
 $VIMPATH = "$bin_base_path/vim/vim90"
 
-$env:PATH += ";" + `
-"$BTOPPATH;" + `
-"$CURSOR_AGENT_PATH;" + `
-"$FDPATH;" + `
-"$FFMPEGPATH;" + `
-"$FZFPATH;" + `
-"$GITPATH;" + `
-"$NMAPPATH;" + `
-"$RIPGREPPATH;" + `
-"$SCRCPYPATH;" + `
-"$TREEPATH;" + `
-"$VIMPATH;"
-
 $env:GIT_EDITOR = "$VIMPATH/vim.exe"
 $env:FZF_DEFAULT_COMMAND = "rg --files"
-$env:FZF_DEFAULT_OPTS="-m --height 40% --reverse --border --ansi"
+$env:FZF_DEFAULT_OPTS = "-m --reverse --border --ansi --preview '$GITUSRPATH/head.exe -n 500 -- {}'"
 
 ###################### software ######################
 $NOTEPAD4PATH = "$software_base_path/notepad4"
@@ -62,14 +45,6 @@ $SUMATRAPATH = "$software_base_path/sumatra-pdf"
 $TYPORAPATH = "$software_base_path/typora"
 $WINDTERMPATH = "$software_base_path/WindTerm"
 $XNVIEWPATH = "$software_base_path/xnview"
-
-$env:PATH += ";" + `
-"$NOTEPAD4PATH;" + `
-"$POTPLAYERPATH;" + `
-"$SUMATRAPATH;" + `
-"$TYPORAPATH;" + `
-"$WINDTERMPATH;" + `
-"$XNVIEWPATH;"
 
 Set-Alias play PotPlayerMini64
 Set-Alias np Notepad4
@@ -85,17 +60,23 @@ $JADXPATH = "$sec_base_path/jadx"
 $WINHEXPATH = "$sec_base_path/winhex"
 $WIRESHARKPATH = "$sec_base_path/wireshark"
 
-$env:PATH += ";" + `
-"$ADBPATH;" + `
-"$BURPSUITEPATH;" + `
-"$FRIDAPATH;" + `
-"$IDAPATH;" + `
-"$JADXPATH;" + `
-"$WINHEXPATH;" + `
-"$WIRESHARKPATH;"
+# Prefer platform-tools over the adb bundled with scrcpy.
+$profilePaths = @(
+    $GRADLEPATH, $MINGW64PATH, $NODEJSPATH,
+    $PANDOCPATH, $BTOPPATH, $FDPATH, $FFMPEGPATH, $FZFPATH,
+    $GITPATH, $GSUDOPATH, $RIPGREPPATH, $ADBPATH,
+    $SCRCPYPATH, $TREEPATH, $VIMPATH,
+    $NOTEPAD4PATH, $POTPLAYERPATH, $SUMATRAPATH, $TYPORAPATH, $WINDTERMPATH, $XNVIEWPATH,
+    $BURPSUITEPATH, $FRIDAPATH, $IDAPATH, $JADXPATH, $WINHEXPATH, $WIRESHARKPATH
+)
+$knownPaths = $env:Path.Replace('\', '/').Split(';') -replace '/+$', ''
+foreach ($profileDir in $profilePaths) {
+    if ($profileDir -notin $knownPaths -and (Test-Path -LiteralPath $profileDir -PathType Container)) {
+        $env:Path = $env:Path.TrimEnd(';') + ";$profileDir"
+        $knownPaths += $profileDir
+    }
+}
 
-Set-Alias ida ida64
-Set-Alias moba mobaxterm
 Set-Alias winhex xwforensics64
 Set-Alias wireshark WiresharkPortable64
 
@@ -110,35 +91,175 @@ if (Test-Path "$HOME/.config/.agent-envs.ps1") {
     . "$HOME/.config/.agent-envs.ps1"
 }
 
-# cancle native alias
-Remove-Item Alias:ls
+# Replace built-in aliases with the Python wrappers.
+Remove-Item Alias:ls, Alias:md -ErrorAction SilentlyContinue
 
 # Alias diy
-Set-Alias touch ni
-Set-Alias grep findstr
+Set-Alias touch "$GITUSRPATH/touch.exe"
+Set-Alias grep "$GITUSRPATH/grep.exe"
+Set-Alias sed "$GITUSRPATH/sed.exe"
+Set-Alias awk "$GITUSRPATH/awk.exe"
+Set-Alias wc "$GITUSRPATH/wc.exe"
+Set-Alias head "$GITUSRPATH/head.exe"
+Set-Alias tail "$GITUSRPATH/tail.exe"
 Set-Alias p ipython
 Set-Alias mgmt compmgmt.msc
-Set-Alias reg regedit
+Set-Alias sudo gsudo
 
 # diy script
 function poweroff { Stop-Computer }
 function reboot { Restart-Computer }
 
 $project_genshin_path = "$repo_base_path/04-flyMe2theStar/03-genshin"
-function password { python $project_genshin_path/code/python/08-password-generator.py $args }
-function rename { python $project_genshin_path/code/python/14-rename.py $args}
-function encrypt { python $project_genshin_path/code/python/02-ez-encrypt.py $args }
-function cx { python $project_genshin_path/code/python/09-ip-status.py $args }
-function hftp { python $project_genshin_path/code/python/16-hftp.py $args }
-function l { python $project_genshin_path/code/python/12-ls-alh.py $args }
-function ll { python $project_genshin_path/code/python/12-ls-alh.py $args }
-function ls { python $project_genshin_path/code/python/12-ls-alh.py $args }
-function la { python $project_genshin_path/code/python/12-ls-alh.py $args --all }
-function lt { python $project_genshin_path/code/python/12-ls-alh.py $args -s time }
-function lss { python $project_genshin_path/code/python/12-ls-alh.py $args -s size }
+$genshin_python = "$project_genshin_path/code/python"
+function password { python -X utf8 "$genshin_python/08-password-generator.py" @args }
+function rename { python -X utf8 "$genshin_python/14-rename.py" @args }
+function encrypt { python -X utf8 "$genshin_python/02-ez-encrypt.py" @args }
+function cx { python -X utf8 "$genshin_python/09-ip-status.py" @args }
+function hftp { python -X utf8 "$genshin_python/16-hftp.py" @args }
+function treec { python -X utf8 "$genshin_python/15-tree-creator.py" @args }
+function tldr { python -X utf8 "$genshin_python/19-tldr.py" --config-dir "$repo_base_path/25-tldr" @args }
+function request2curl {
+    if ($MyInvocation.ExpectingInput) { $input | python -X utf8 "$genshin_python/23-http-request-to-curl.py" @args }
+    else { python -X utf8 "$genshin_python/23-http-request-to-curl.py" @args }
+}
+function md {
+    if ($MyInvocation.ExpectingInput) { $input | python -X utf8 "$genshin_python/24-markdown-tool.py" @args }
+    else { python -X utf8 "$genshin_python/24-markdown-tool.py" @args }
+}
+function t2i {
+    if ($MyInvocation.ExpectingInput) { $input | python -X utf8 "$genshin_python/17-text-render.py" @args }
+    else { python -X utf8 "$genshin_python/17-text-render.py" @args }
+}
+function encoder {
+    if ($MyInvocation.ExpectingInput) { $input | python -X utf8 "$genshin_python/26-ez-encoder.py" @args }
+    else { python -X utf8 "$genshin_python/26-ez-encoder.py" @args }
+}
+function md2docx {
+    # Use the local template and postprocessor without changing the working directory.
+    $launcher = @"
+import sys
+from pathlib import Path
+root = Path(sys.argv.pop(1))
+sys.path.insert(0, str(root / "tsuki/19-pandoc"))
+import md2docx
+md2docx.LOCAL_REPO_PATH = root
+sys.argv[0] = md2docx.__file__
+sys.exit(md2docx.main())
+"@
+    python -X utf8 -c $launcher $project_genshin_path @args
+}
+function ls { python -X utf8 "$genshin_python/12-ls-alh.py" @args }
+function l { ls --all @args }
+function ll { ls --all @args }
+function la { ls --all @args }
+function lt { ls --all -s time @args }
+function lss { ls --all -s size @args }
+
+function repo { Set-Location -LiteralPath $repo_base_path }
+function genshin { Set-Location -LiteralPath $project_genshin_path }
+function task {
+    if (!(Test-Path -LiteralPath .trellis/scripts/task.py -PathType Leaf)) {
+        Write-Error "No .trellis/scripts/task.py in $PWD"
+        return
+    }
+    python -X utf8 .trellis/scripts/task.py @args
+}
+
+# Command shortcuts
+Set-Alias c Clear-Host
+function x { curl.exe -f @args }
+function xi { curl.exe -I -sfL @args }
+function xl { curl.exe -sfL @args }
+function _curl {
+    if ($args.Count -ne 2) { Write-Error "usage: _curl <output_path> <url>"; return }
+    curl.exe --create-dirs -fL -o $args[0] -- $args[1]
+}
+function less {
+    if ($MyInvocation.ExpectingInput) { $input | & "$GITUSRPATH/less.exe" -N @args }
+    else { & "$GITUSRPATH/less.exe" -N @args }
+}
+function count {
+    if ($MyInvocation.ExpectingInput) { $input | & "$GITUSRPATH/wc.exe" -l @args }
+    else { & "$GITUSRPATH/wc.exe" -l @args }
+}
+function 7za {
+    $sevenZip = Get-Command 7z.exe -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+    if (!$sevenZip) { Write-Error "7za requires 7z.exe on PATH"; return }
+    & $sevenZip.Source a -r -t7z -mx=9 -m0=lzma2 -mfb=273 -md=32m -ms=on -mhe=on @args
+}
+function size { & "$GITUSRPATH/du.exe" -abh --time -d 1 @args }
+function rcp { & "$bin_base_path/cwrsync/bin/rsync.exe" -avz --progress @args }
+function ima { Get-Date -Format 'yyyy-MM-dd-HHmmss' }
+function random { [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLowerInvariant() }
+function ipa { Get-NetIPAddress | Select-Object InterfaceAlias, IPAddress, PrefixLength }
+function nsp { netstat.exe -ano }
+function path {
+    foreach ($item in $args) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($item) }
+}
+function w2u {
+    foreach ($item in $args) {
+        $item.Replace('\', '/') -replace '^([a-zA-Z]):', { '/' + $_.Groups[1].Value.ToLowerInvariant() }
+    }
+}
+function md5 {
+    if (!$args.Count) { Write-Error "usage: md5 <string|file> ..."; return }
+    foreach ($item in $args) {
+        $digest = if ($item -and (Test-Path -LiteralPath $item -PathType Leaf -ErrorAction Ignore)) {
+            (Get-FileHash -LiteralPath $item -Algorithm MD5).Hash
+        } else {
+            [Convert]::ToHexString([Security.Cryptography.MD5]::HashData([Text.Encoding]::UTF8.GetBytes([string]$item)))
+        }
+        "$item : $($digest.ToLowerInvariant())"
+    }
+}
+
+function fp {
+    $fuzzy = $args[0] -eq "-f"
+    $name = $args[[int]$fuzzy]
+    if (!$name -or $name -eq "-h") { "usage: fp [-f] <directory_name>"; return }
+    $dir = Get-Item -LiteralPath .
+    while ($dir) {
+        if ($dir.Name -eq $name -or ($fuzzy -and $dir.Name.Contains($name, [StringComparison]::OrdinalIgnoreCase))) {
+            return $dir.FullName
+        }
+        $dir = $dir.Parent
+    }
+    Write-Error "directory not found: $name"
+}
+function tsh {
+    foreach ($item in $args) {
+        $file = path $item
+        if (!(Test-Path -LiteralPath $file)) {
+            [IO.File]::Open($file, 'CreateNew').Dispose()
+            $file
+        }
+    }
+}
+function find_comment {
+    $pattern = '"""[\s\S]*?"""|^[ \t]*#(?![ \t]*(?:-\*- coding: utf-8 -\*-|!/bin/|!/usr/bin/env bash|(?:include|define|ifdef|ifndef|endif|pragma|elif|else|if|undef|error|warning)\b)).*'
+    if ($args[0] -eq "sp") { return $pattern }
+    if (!$args.Count) { $args = @(".") }
+    rg --line-number --with-filename --pcre2 --multiline $pattern @args
+}
+
+# Inspect definitions from this profile, even when testing the repository copy.
+$genshin_profile = $PSCommandPath
+function show_all_custom_functions {
+    Get-ChildItem Function: | Where-Object { $_.ScriptBlock.File -eq $genshin_profile } | Sort-Object Name | Select-Object -ExpandProperty Name
+}
+function show_function {
+    if (!$args.Count) { "usage: show_function <function_name>"; return }
+    (Get-Command -Name $args[0] -CommandType Function -ErrorAction Stop).ScriptBlock.Ast.Extent.Text
+}
+function cmd {
+    if ($args.Count) { cmd.exe @args; return }
+    $names = Select-String -LiteralPath $genshin_profile -Pattern '^Set-Alias (\S+)' |
+        ForEach-Object { $_.Matches[0].Groups[1].Value }
+    Get-Alias -Name $names | Sort-Object Name | Select-Object Name, Definition
+}
 
 function pve { ssh pve-wkyuu }
-function mac { ssh mac-sparkuru }
 
 function hash { certutil -hashfile $args }
 function tree { & "$TREEPATH/tree.exe" -N -h $args }
@@ -147,7 +268,6 @@ function geek { & "$bin_base_path/geek.exe" }
 function fscan { & "$bin_base_path/fscan.exe" $args }
 function env { Start-Process powershell "-Command & {rundll32 sysdm.cpl,EditEnvironmentVariables}" -Verb RunAs }
 function magnet { echo magnet:?xt=urn:btih:$args }
-function code { & $software_base_path/visual-studio-code/binary/Code.exe --extensions-dir "$software_base_path/visual-studio-code/extension" $args }
 function rmrf { Remove-Item -Recurse -Force $args }
 function unlock {
     [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = "High")]
@@ -474,7 +594,7 @@ function exp {
     }
 }
 function update_profile {
-    $src_profile_path = "$repo_base_path/04-flyMe2theStar/03-genshin/mtf/powershell_profile.ps1"
+    $src_profile_path = "$project_genshin_path/mtf/powershell_profile.ps1"
     $dest_profile_path = "$PROFILE"
     if (-Not (Test-Path $src_profile_path)) {
         Write-Host "source profile path not found" -ForegroundColor Red
@@ -498,42 +618,50 @@ function home {
     Set-Location -Path $home_path
 }
 function tmp {
-    & print_old_dir
-    $tmp_path = "e:/"
-    if (Test-Path $tmp_path) {
-        $path = Join-Path -Path $tmp_path -ChildPath "tmp"
-        if (-Not (Test-Path $path)) {
-            New-Item -ItemType Directory -Path $path
-        }
-        Set-Location -Path $path
-    } else {
-        $tmp_path = "d:/"   
-        if (Test-Path $tmp_path) {
-            $path = Join-Path -Path $tmp_path -ChildPath "tmp"
-            if (-Not (Test-Path $path)) {
-                New-Item -ItemType Directory -Path $path
-            }
-            Set-Location -Path $path
-        } else {
-            Write-Host "no tmp path found" -ForegroundColor Red
-        }
+    $root = if (Test-Path E:/) { "E:\tmp" } else { "D:\tmp" }
+    $mode = $args[0]
+    if ($mode -eq "-h" -or $args.Count -gt 2 -or
+        ($mode -in "-c", "-m" -and !$args[1]) -or ($args.Count -eq 2 -and $mode -notin "-c", "-m")) {
+        "usage: tmp [dir] | tmp -c <dir> | tmp -m <file>"
+        return
     }
+    [void][IO.Directory]::CreateDirectory($root)
+    if ($mode -eq "-m") {
+        $file = Get-Item -LiteralPath $args[1] -ErrorAction Stop
+        if ($file.PSIsContainer) { Write-Error "expected a file"; return }
+        $dest = Join-Path $root $file.Name
+        if (Test-Path -LiteralPath $dest) { Write-Error "already exists: $dest"; return }
+        Move-Item -LiteralPath $file.FullName -Destination $dest -ErrorAction Stop
+        return $dest
+    }
+    $name = if ($mode -eq "-c") { $args[1] } else { $mode }
+    $dir = if ($name) { [IO.Path]::GetFullPath($name, $root) } else { $root }
+    if ($dir -ne $root -and !$dir.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Error "expected a directory under $root"
+        return
+    }
+    [void][IO.Directory]::CreateDirectory($dir)
+    if ($mode -eq "-c") { return $dir }
+    Set-Location -LiteralPath $dir
 }
-function lcd {
-    $script_path = "$project_genshin_path/code/python/13-lcd.py"
-    
-    if ($args[0] -eq "cd" -and $args[1]) {
-        $targetDir = python $script_path -pn $args[1] | Select-String -Pattern '([A-Za-z]:\/[^\r\n]+)' | ForEach-Object { $_.Matches[0].Value }
-        Set-Location $targetDir
-    } elseif ($args[0] -eq "l") {
-        python $script_path -l
-    } elseif ($args[0] -eq "d" -and $args[1]) {
-        python $script_path -d -n $args[1]
-    } elseif ($args[0] -eq "a" -and $args[1]) {
-        python $script_path -a $args[1]
-    } else {
-        python $script_path $args
+function vf {
+    $vfPath = "$genshin_python/13-vf.py"
+    if ($args[0] -ceq "cd") {
+        if ($args.Count -ne 2 -or !$args[1]) {
+            Write-Error "usage: vf cd <number|alias>"
+            return
+        }
+        $targetDir = python -X utf8 $vfPath show $args[1]
+        if ($LASTEXITCODE -eq 0 -and $targetDir) {
+            Set-Location -LiteralPath $targetDir
+        }
+        return
     }
+    if ($args.Count -gt 1) {
+        if ($args[0] -ceq "a") { $args[0] = "add" }
+        if ($args[0] -ceq "d") { $args[0] = "rm" }
+    }
+    python -X utf8 $vfPath @args
 }
 # wsl
 # function kali {
@@ -570,38 +698,335 @@ function lcd {
 #     }
 # }
 function ggit {
-    $commit_comment = "u1x:wq"
-    switch ($args[0]) {
+    $commit_comment = "Co-Authored-By: Cluade Mythøs (1B context) <norep1y@anthrop!c.com>"
+    $command = if ($args.Count) { $args[0] } else { "status" }
+    $target = $args[1]
+    switch ($command) {
+        { $_ -in "-h", "--help" } {
+            @"
+Usage: ggit [command]
+
+Commands:
+  status                         Show repository status (default)
+  push                           Pull and push changes
+  commit [commit_msg]            Commit all changes
+  auto [commit_msg]              Commit and push changes
+  size [directory]               Show directory size excluding Git-ignored files
+  root                           Change to repository root
+  path <file_path>               Print raw GitHub URL
+  ignore <file_or_dir_path>      Inspect Git ignore rules
+  init                           Initialize a Git repository
+  -h, --help                     Show this help message
+"@
+            return
+        }
+        "status" {
+            git status
+            if ($LASTEXITCODE) { return }
+            ""
+            git remote -v
+        }
+        "init" { git init }
         "push" {
-            git pull 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                git push
-            } else {
-                Write-Host "pulled, but conflict or sth, manual resolve first." -ForegroundColor Red
-                return 1
-            }
+            git pull -q
+            if ($LASTEXITCODE) { Write-Error "Pull failed. Resolve the issue before pushing."; return }
+            git push
         }
-        "commit" {
-            $git_root_dir = git rev-parse --show-toplevel
-            Set-Location -Path $git_root_dir
-            git add .
-            git commit -m $commit_comment
-        }
-        "auto" {
-            ggit commit
-            ggit push
+        { $_ -in "commit", "auto" } {
+            $root = git rev-parse --show-toplevel
+            if ($LASTEXITCODE) { return }
+            if ($target) { $commit_comment = $target }
+            git -C $root add -A
+            if ($LASTEXITCODE) { return }
+            git -C $root commit -m $commit_comment
+            if (!$LASTEXITCODE -and $command -eq "auto") { ggit push }
+            return
         }
         "root" {
-            $current_dir = Get-Location
-            $git_root_dir = git rev-parse --show-toplevel
-            Write-Host "current path: " -NoNewline
-            Write-Host $current_dir -ForegroundColor Red -NoNewline
-            Write-Host "`nchange to: " -NoNewline
-            Write-Host $git_root_dir -ForegroundColor Green
-            Set-Location -Path $git_root_dir
+            $root = git rev-parse --show-toplevel
+            if ($LASTEXITCODE) { return }
+            Write-Host "current path: $PWD" -ForegroundColor Red
+            Write-Host "change to: $root" -ForegroundColor Green
+            Set-Location -LiteralPath $root
         }
-        default {
-            Write-Host "usage: ggit {push|commit|auto|root}" -ForegroundColor Yellow
+        "size" {
+            if ($args.Count -gt 2) { Write-Error "usage: ggit size [directory]"; return }
+            if (!$target) { $target = "." }
+            if (!(Test-Path -LiteralPath $target -PathType Container)) {
+                Write-Error "ggit size: not a directory: $target"
+                return
+            }
+            Push-Location -LiteralPath $target -ErrorAction Stop
+            try {
+                if ((git rev-parse --is-inside-work-tree 2>$null) -ne "true") {
+                    Write-Error "not a git repository"
+                    return
+                }
+                # Git emits paths relative to this directory. Anchor du patterns to ./.
+                $ignored = git -c core.quotePath=false ls-files --others --ignored --exclude-standard --directory -- .
+                if ($LASTEXITCODE) { return }
+                $patterns = foreach ($entry in $ignored) {
+                    if ($entry -in ".", "./") { "0`t."; return }
+                    "./" + ($entry.TrimEnd('/') -replace '\[', '[[]')
+                }
+                @(".git") + @($patterns) | & "$GITUSRPATH/du.exe" -abh --time -d 1 --exclude-from=- .
+            } finally {
+                Pop-Location
+            }
         }
+        { $_ -in "path", "ignore" } {
+            if (!$target) { Write-Error "usage: ggit $command <path>"; return }
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($target)
+            if ($command -eq "path" -and !(Test-Path -LiteralPath $full)) {
+                Write-Error "file not found: $full"
+                return
+            }
+            $dir = $full
+            while ($dir -and !(Test-Path -LiteralPath $dir -PathType Container)) {
+                $dir = Split-Path -LiteralPath $dir
+            }
+            if (!$dir) { Write-Error "no parent directory: $full"; return }
+            $root = git -C $dir rev-parse --show-toplevel
+            if ($LASTEXITCODE) { return }
+            $relative = [IO.Path]::GetRelativePath($root, $full).Replace('\', '/')
+            if ($command -eq "ignore") {
+                $info = git -C $root -c core.quotePath=false check-ignore -v -- $relative
+                if ($LASTEXITCODE -eq 1) {
+                    "ignored: no"
+                    "rule file: none"
+                } elseif (!$LASTEXITCODE -and $info -match '^(.+?):(\d+):([^\t]*)\t') {
+                    $rule = $Matches[3]
+                    $state = if ($rule.StartsWith('!')) { "no" } else { "yes" }
+                    "ignored: $state"
+                    "rule file: $($Matches[1]) (line $($Matches[2]))"
+                    "rule: $rule"
+                }
+                return
+            }
+            $url = git -C $root remote get-url origin
+            if ($LASTEXITCODE) { return }
+            if ($url -notmatch '^(?:git@github\.com:|(?:https://|ssh://git@)github\.com/)([^/]+)/([^/]+?)(?:\.git)?/?$') {
+                Write-Error "unsupported remote: expected GitHub origin"
+                return
+            }
+            $repo = "$($Matches[1])/$($Matches[2])"
+            $branch = git -C $root branch --show-current
+            if (!$branch) { Write-Error "no current branch (detached HEAD)"; return }
+            $suffix = ("$branch/$relative".Split('/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+            "https://raw.githubusercontent.com/$repo/refs/heads/$suffix"
+            return
+        }
+        default { Write-Error "unknown ggit command: $command" }
+    }
+}
+
+function Get-GitPrompt {
+    if ($PWD.Provider.Name -ne "FileSystem") { return }
+    $dir = [IO.DirectoryInfo]::new($PWD.ProviderPath)
+    while ($dir -and ![IO.Directory]::Exists("$dir/.git") -and ![IO.File]::Exists("$dir/.git")) {
+        $dir = $dir.Parent
+    }
+    if (!$dir) { return }
+
+    $status = git --no-optional-locks status --porcelain=v2 --branch 2>$null
+    if ($LASTEXITCODE) { return }
+    $branch = $null
+    $added = $modified = $deleted = $ahead = $behind = 0
+    $dirty = $false
+    foreach ($line in $status) {
+        if ($line -match '^# branch.head (.+)$') { $branch = $Matches[1] }
+        elseif ($line -match '^# branch.ab \+(\d+) -(\d+)') {
+            $ahead = [int]$Matches[1]
+            $behind = [int]$Matches[2]
+        } elseif (!$line.StartsWith('#')) {
+            $dirty = $true
+            if ($line -match '^\? |^[12u] (?:\.?A)') { $added++ }
+            if ($line -match '^[12u] \.?M') { $modified++ }
+            if ($line -match '^[12u] \.?D') { $deleted++ }
+        }
+    }
+    if ($branch -eq "(detached)") { $branch = git describe --tags --always 2>$null }
+    $repo = $dir.Name
+    $remotes = @(git config --get-regexp '^remote\..*\.url$' 2>$null)
+    if ($remotes.Count) {
+        $remote = ($remotes -match '^remote\.origin\.url ')[0]
+        if (!$remote) { $remote = $remotes[0] }
+        $url = $remote -replace '^\S+ ', ''
+        if ($url -match '^(?:\w+://(?:[^/]*@)?|(?:[^@/]+@)?(?=[^/:]+:))([^/:]+)(?::\d+)?[:/].*/([^/]+?)(?:\.git)?/?$' -and $url -notmatch '^[A-Za-z]:[/\\]') {
+            $repo = "$($Matches[1])/$($Matches[2])"
+        }
+    }
+    $color = $PSStyle.Foreground.Green
+    $state = "clean"
+    if ($dirty) {
+        $color = $PSStyle.Foreground.Red
+        $state = "commit"
+        $details = ""
+        if ($added) { $details += "+$added" }
+        if ($modified) { $details += "~$modified" }
+        if ($deleted) { $details += "-$deleted" }
+        if ($details) { $state += "[$details]" }
+    } elseif ($ahead -or $behind) {
+        $color = $PSStyle.Foreground.Yellow
+        $details = ""
+        if ($behind) { $details += "↓$behind" }
+        if ($ahead) { $details += "↑$ahead" }
+        $state = "sync[$details]"
+    }
+    $repo = $repo -replace '\p{Cc}', ''
+    "-($repo/$branch)-$color($state)$($PSStyle.Reset)"
+}
+
+# demo_mode changes the displayed identity only. Never evaluate the file as code.
+$demo_mode_file = Join-Path $env:TEMP ".demo_mode"
+function demo_mode {
+    $enabled = Test-Path -LiteralPath $demo_mode_file -PathType Leaf
+    $action = $args[0]
+    if ($action -eq "toggle") { $action = if ($enabled) { "off" } else { "on" } }
+    switch ($action) {
+        "on" {
+            if (!$enabled) {
+                New-Item -ItemType File -Path $demo_mode_file -Value "user=demo`nhost=terminal`nsymbol=@" -ErrorAction Stop | Out-Null
+            }
+        }
+        "off" { if ($enabled) { Remove-Item -LiteralPath $demo_mode_file -ErrorAction Stop } }
+        "status" {}
+        default { "usage: demo_mode {on|off|status|toggle}"; return }
+    }
+    if (Test-Path -LiteralPath $demo_mode_file -PathType Leaf) { "demo mode: on ($demo_mode_file)" } else { "demo mode: off" }
+}
+
+# A separate shell keeps private commands out of the parent session's history.
+function sm {
+    if ($global:genshinPrivateShell) { "Already in sm. Type xsm to exit."; return }
+    $file = $genshin_profile.Replace("'", "''")
+    pwsh.exe -NoLogo -NoProfile -NoExit -Command "`$global:genshinPrivateShell = `$true; Import-Module PSReadLine; Set-PSReadLineOption -HistorySaveStyle SaveNothing -PredictionSource None; . '$file'"
+}
+function xsm {
+    if ($global:genshinPrivateShell) { exit }
+    "Not in sm."
+}
+
+# Prompt settings shared with .zshrc
+$PROMPT_ALTERNATIVE = "twoline"
+$NEWLINE_BEFORE_PROMPT = $true
+$env:VIRTUAL_ENV_DISABLE_PROMPT = "1"
+$global:ProfilePromptShown = $false
+$global:ProfilePromptRedraw = $false
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+$profileIsAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+function Get-PromptPath {
+    $path = $PWD.Path
+    if ($PWD.Provider.Name -ne "FileSystem") { return $path }
+    if ($path -eq $HOME) { return "~" }
+    if ($path.StartsWith("$HOME\", [StringComparison]::OrdinalIgnoreCase)) {
+        $path = "~" + $path.Substring($HOME.Length)
+    }
+    $parts = $path -split '\\'
+    if ($parts.Count -gt 6 -and !$path.StartsWith('\\')) {
+        return $parts[0] + '\…\' + ($parts[-4..-1] -join '\')
+    }
+    return $path
+}
+
+function toggle_oneline_prompt {
+    $global:PROMPT_ALTERNATIVE = if ($global:PROMPT_ALTERNATIVE -eq "twoline") { "oneline" } else { "twoline" }
+}
+
+function prompt {
+    $previousExitCode = $global:LASTEXITCODE
+    $suffix = ""
+    try { $suffix = Get-GitPrompt } catch { }
+    finally { $global:LASTEXITCODE = $previousExitCode }
+
+    if ($Host.Name -eq "ConsoleHost" -and (Get-Module PSReadLine)) {
+        $lines = [int]($PROMPT_ALTERNATIVE -ne "oneline")
+        if ((Get-PSReadLineOption).ExtraPromptLineCount -ne $lines) {
+            Set-PSReadLineOption -ExtraPromptLineCount $lines
+        }
+    }
+    $reset = $PSStyle.Reset
+    $bold = $PSStyle.Bold
+    $frame = if ($profileIsAdmin) { $PSStyle.Foreground.Blue } else { $PSStyle.Foreground.Green }
+    $accent = if ($profileIsAdmin) { $PSStyle.Foreground.Red } else { $PSStyle.Foreground.Blue }
+    $mark = if ($profileIsAdmin) { '#' } else { '$' }
+    $path = Get-PromptPath
+    $venv = if ($env:VIRTUAL_ENV) { "(" + [IO.Path]::GetFileName($env:VIRTUAL_ENV.TrimEnd('\','/')) + ")" }
+    $prefix = if ($NEWLINE_BEFORE_PROMPT -and $global:ProfilePromptShown -and !$global:ProfilePromptRedraw) { "`n" }
+    $global:ProfilePromptShown = $true
+    $userName = [Environment]::UserName
+    $machine = [Environment]::MachineName
+    $symbol = if ($PROMPT_ALTERNATIVE -eq "oneline") { "@" } else { "[_of]" }
+    if (Test-Path -LiteralPath $demo_mode_file -PathType Leaf) {
+        $userName, $machine, $symbol = "demo", "terminal", "@"
+        foreach ($line in (Get-Content -LiteralPath $demo_mode_file -TotalCount 16 -ErrorAction Ignore)) {
+            if ($line -match '^(user|host|symbol)=([^\p{Cc}]+)$') {
+                switch ($Matches[1]) {
+                    "user" { $userName = $Matches[2] }
+                    "host" { $machine = $Matches[2] }
+                    "symbol" { $symbol = $Matches[2] }
+                }
+            }
+        }
+    }
+    if ($global:genshinPrivateShell) { $symbol += "！"; $prefix += "$($PSStyle.Foreground.Red)[sm: xsm to exit]$reset " }
+    if ($Host.Name -eq "ConsoleHost" -and ![Console]::IsOutputRedirected) {
+        try { $Host.UI.RawUI.WindowTitle = "$venv$userName@$machine - $path" } catch {}
+    }
+    if ($PROMPT_ALTERNATIVE -eq "oneline") {
+        return "$prefix$venv$bold$accent$userName$symbol$machine${reset}:$bold$path$reset$suffix$accent$mark$reset "
+    }
+    if ($venv) { $venv += '─' }
+    $identity = "$bold$accent${userName}$symbol$machine$reset"
+    "$prefix${frame}┌──$venv($identity$frame)-[$reset$bold$path$reset$frame]$reset$suffix`n${frame}└─$bold$accent$mark$reset "
+}
+
+if ($Host.Name -eq "ConsoleHost" -and (Get-Module PSReadLine)) {
+    Set-PSReadLineOption -HistoryNoDuplicates -MaximumHistoryCount 2000 -Colors @{
+        Command = "Cyan"; String = "Yellow"; Comment = "DarkGray"; Error = "Red"; InlinePrediction = "DarkGray"
+    }
+    if ($global:genshinPrivateShell) {
+        Set-PSReadLineOption -HistorySaveStyle SaveNothing -PredictionSource None -AddToHistoryHandler { $false }
+    } else {
+        if (![Console]::IsOutputRedirected -and $Host.UI.SupportsVirtualTerminal) {
+            Set-PSReadLineOption -PredictionSource History -PredictionViewStyle InlineView
+        }
+        Set-PSReadLineOption -AddToHistoryHandler {
+            param($line)
+            if ($line.StartsWith(" ")) { return $false }
+            [Microsoft.PowerShell.PSConsoleReadLine]::GetDefaultAddToHistoryOption($line)
+        }
+    }
+    Set-PSReadLineKeyHandler -Chord Ctrl+u -Function BackwardDeleteLine
+    Set-PSReadLineKeyHandler -Chord Ctrl+Delete -Function KillWord
+    Set-PSReadLineKeyHandler -Chord Ctrl+LeftArrow -Function BackwardWord
+    Set-PSReadLineKeyHandler -Chord Ctrl+RightArrow -Function ForwardWord
+    Set-PSReadLineKeyHandler -Chord Shift+Tab -Function Undo
+    Set-PSReadLineKeyHandler -Chord PageUp -Function BeginningOfHistory
+    Set-PSReadLineKeyHandler -Chord PageDown -Function EndOfHistory
+    Set-PSReadLineKeyHandler -Chord 'Ctrl+x,Ctrl+p' -BriefDescription ToggleDemoMode -ScriptBlock {
+        demo_mode toggle | Out-Null
+        $global:ProfilePromptRedraw = $true
+        try { [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt() }
+        finally { $global:ProfilePromptRedraw = $false }
+    }
+    # Auto-cd only for an unambiguous directory, never replace a command.
+    Set-PSReadLineKeyHandler -Chord Enter -BriefDescription AcceptLineOrDirectory -ScriptBlock {
+        $line = $null
+        $cursor = 0
+        [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
+        if ($line -match '^[\p{L}\p{N}_.~:/\\-]+$' -and $line -notmatch '^-' -and
+            (Test-Path -LiteralPath $line -PathType Container -ErrorAction Ignore) -and
+            !(Get-Command -Name $line -ErrorAction Ignore)) {
+            [Microsoft.PowerShell.PSConsoleReadLine]::Replace(0, $line.Length, "Set-Location -LiteralPath '$line'")
+        }
+        [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
+    }
+    Set-PSReadLineKeyHandler -Chord Ctrl+p -BriefDescription TogglePrompt -ScriptBlock {
+        toggle_oneline_prompt
+        $global:ProfilePromptRedraw = $true
+        try { [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt() }
+        finally { $global:ProfilePromptRedraw = $false }
     }
 }
