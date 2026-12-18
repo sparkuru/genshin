@@ -77,14 +77,21 @@ Start-Service sshd
 
 ## allow pubkey login only
 
-Append the contents of `~/.ssh/id_rsa.pub` to the Windows account's key file.
+Check the target user's group membership with `net localgroup Administrators`.
 
-- Administrators (shared) — `C:\ProgramData\ssh\administrators_authorized_keys` (SYSTEM and Administrators only)
-- Standard users — `%USERPROFILE%\.ssh\authorized_keys`
+**Administrators** — Windows OpenSSH ignores the user's `.ssh\authorized_keys` by default.
 
-Verify key login first. 
+Run PowerShell as administrator and paste the client's `~/.ssh/id_rsa.pub` into the shared key file.
 
-In `C:\ProgramData\ssh\sshd_config`, set these options before the first `Match` block.
+```powershell
+$file = "$env:ProgramData\ssh\administrators_authorized_keys"
+Add-Content -Path $file -Value (Read-Host "Paste public key") -Encoding ascii
+icacls.exe $file /inheritance:r /grant "*S-1-5-32-544:F" "SYSTEM:F"
+```
+
+**Standard users** — append the public key to `%USERPROFILE%\.ssh\authorized_keys` instead.
+
+In `C:\ProgramData\ssh\sshd_config`, set these options **before** the first `Match` block.
 
 ```sshconfig
 PubkeyAuthentication yes
