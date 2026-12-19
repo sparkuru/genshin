@@ -1,0 +1,25 @@
+# Private environment overrides
+.env
+.env.*
+!.env.example
+
+# Runtime state, private configuration and exported certificates
+/data/
+/config/node.toml
+/.deploy-initialized
+/.rollback*/
+*.pem
+*.key
+
+# Python development
+/app/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+/config/default-node
+/.bootstrap-image
+
+# This distributed skill is part of the release.
+!/skills/neohive/SKILL.md
