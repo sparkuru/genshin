@@ -194,6 +194,30 @@ async def test_dashboard_setup_is_single_use_and_logout_invalidates_session(link
         assert (await client.get("connections")).status_code == 401
 
 
+async def test_desktop_grant_is_scoped_and_revoked(linked_nodes, monkeypatch) -> None:
+    transport = httpx.ASGITransport(app=linked_nodes.a_apps["admin"])
+    admin = linked_nodes.a.settings.admin_token_path.read_text().strip()
+    async with httpx.AsyncClient(transport=transport, base_url="https://test") as client:
+        assert (await client.post("/api/v1/desktop")).status_code == 401
+        headers = {"Authorization": f"Bearer {admin}"}
+        for logout in (True, False):
+            response = await client.post("/api/v1/desktop", headers=headers)
+            assert response.status_code == 200
+            # nginx forwards the cookie from /vnc/ to its internal subrequest.
+            cookie = client.build_request("GET", "/vnc/websockify").headers["cookie"]
+            grant = {"Cookie": cookie}
+            assert (await client.get("/desktop-auth", headers=grant)).status_code == 200
+            assert (await client.get("/api/v1/connections", headers=grant)).status_code == 401
+            if logout:
+                assert (await client.post("/api/v1/logout", headers=headers)).status_code == 200
+            else:
+                import time
+
+                future = time.time() + 91
+                monkeypatch.setattr(time, "time", lambda: future)
+            assert (await client.get("/desktop-auth", headers=grant)).status_code == 403
+
+
 async def test_dashboard_rejects_other_identity_on_address_change(linked_nodes) -> None:
     a, b = linked_nodes.a, linked_nodes.b
     transport = httpx.ASGITransport(app=linked_nodes.a_apps["admin"])

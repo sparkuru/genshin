@@ -199,6 +199,9 @@ def build_admin_app(runtime: NodeRuntime) -> FastAPI:
 
     codes: dict[str, tuple[float, str]] = {}
     sessions: dict[str, tuple[float, str]] = {}
+    desktop_codes: dict[str, tuple[float, str]] = {}
+    desktop_grants: dict[str, tuple[float, str, str]] = {}
+    desktop_cookie = "__Secure-neohive-desktop"
 
     def admin_generation() -> str:
         row = runtime.database.query_one("SELECT token_hash FROM admin_credentials WHERE id=1")
@@ -235,8 +238,54 @@ def build_admin_app(runtime: NodeRuntime) -> FastAPI:
 
     @app.post("/api/v1/logout", dependencies=[Depends(require_admin)])
     async def logout(request: Request) -> dict[str, bool]:
-        sessions.pop(hash_token(bearer(request) or ""), None)
+        owner = hash_token(bearer(request) or "")
+        sessions.pop(owner, None)
+        for key, (_, _, issuer) in list(desktop_grants.items()):
+            if issuer == owner:
+                del desktop_grants[key]
         return {"ok": True}
+
+    @app.post("/desktop-code")
+    async def desktop_code(request: Request) -> dict[str, str]:
+        runtime.auth.verify_admin_token(bearer(request))
+        now = time.time()
+        for key, (deadline, _) in list(desktop_codes.items()):
+            if deadline <= now:
+                del desktop_codes[key]
+        code = "nhweb_desktop_" + secrets.token_urlsafe(32)
+        desktop_codes[hash_token(code)] = (now + 90, admin_generation())
+        return {"code": code}
+
+    @app.post("/api/v1/desktop")
+    async def open_desktop(request: Request) -> JSONResponse:
+        raw = bearer(request) or ""
+        owner = hash_token(raw)
+        now = time.time()
+        if raw.startswith("nhweb_desktop_"):
+            deadline, generation = desktop_codes.pop(owner, (0, ""))
+            if deadline <= now or generation != admin_generation():
+                raise InvalidCredential("desktop code expired or invalid")
+            expires = now + 90
+        else:
+            require_admin(request)
+            expires, generation = sessions.get(owner, (now + 90, admin_generation()))
+        for key, (deadline, _, _) in list(desktop_grants.items()):
+            if deadline <= now:
+                del desktop_grants[key]
+        grant = secrets.token_urlsafe(32)
+        desktop_grants[hash_token(grant)] = (min(expires, now + 90), generation, owner)
+        response = JSONResponse({"ok": True})
+        response.set_cookie(desktop_cookie, grant, max_age=90, path="/vnc/",
+                            secure=True, httponly=True, samesite="strict")
+        return response
+
+    # Only nginx can reach this loopback route. Never accept desktop cookies as admin auth.
+    @app.get("/desktop-auth")
+    async def desktop_auth(request: Request) -> JSONResponse:
+        key = hash_token(request.cookies.get(desktop_cookie, ""))
+        expires, generation, _ = desktop_grants.get(key, (0, "", ""))
+        valid = expires > time.time() and generation == admin_generation()
+        return JSONResponse({"ok": valid}, status_code=200 if valid else 403)
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> str:

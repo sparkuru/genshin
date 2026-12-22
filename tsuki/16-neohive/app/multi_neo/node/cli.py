@@ -301,6 +301,7 @@ def build_parser() -> argparse.ArgumentParser:
     proxy = sub.add_parser("proxy", help="run the local stdio MCP proxy")
     proxy.add_argument("--issue-once", action="store_true", help="issue a local one-use token")
     sub.add_parser("status", help="show local node and pairing status")
+    sub.add_parser("desktop-code", help="generate a one-time desktop code")
     sub.add_parser("setup-code", help="generate a one-time dashboard login code")
     sub.add_parser("admin-token", help="print the administrator token")
     sub.add_parser("admin-init", help="prompt only when no administrator token exists")
@@ -364,6 +365,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "status":
             return command_status(settings)
+        if args.command == "desktop-code":
+            print(_run_admin(settings, "POST", "/desktop-code", {})["code"])
+            return 0
         if args.command == "setup-code":
             print(_run_admin(settings, "POST", "/api/v1/setup-code", {})["code"])
             return 0

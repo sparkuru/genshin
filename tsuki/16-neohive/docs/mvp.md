@@ -129,7 +129,7 @@ Web 页面是节点进程的管理界面，不需要 Django 后台、外部数�
 
 ### 5.4 noVNC 人工访问
 
-每个节点的 Nginx 使用标准 [HTTP Basic Auth](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html)，验证该节点的人类访问用户名和密码，再反向代理本机 noVNC。所有 noVNC 网页、静态资源和 WebSocket 握手都必须经过认证；代理需要正确处理 [WebSocket Upgrade](https://nginx.org/en/docs/http/websocket.html)。
+从管理台打开本机桌面时，Nginx 通过内部子请求验证管理台签发的短时桌面 Cookie，最长有效 90 秒。直接访问时也可使用标准 [HTTP Basic Auth](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html)，验证该节点的人类访问用户名和密码，再反向代理本机 noVNC。所有 noVNC 网页、静态资源和 WebSocket 握手都必须经过认证；代理需要正确处理 [WebSocket Upgrade](https://nginx.org/en/docs/http/websocket.html)。
 
 用户直接访问目标节点的 HTTPS 地址，不经其他节点中转。状态页可以为已配对节点显示其 noVNC 地址，但该地址必须从受信任的节点信息获取且对用户浏览器可达；不能显示或传递密码。
 

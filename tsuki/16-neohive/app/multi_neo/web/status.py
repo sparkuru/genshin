@@ -89,7 +89,7 @@ dialog::backdrop{background:#0a252b70}
   <div id="panel" hidden>
     <div class="spread" id="overview">
       <div><div class="row"><h1 id="name"></h1><span class="badge" id="ready"></span></div><p id="summary"></p></div>
-      <div class="row"><button id="refresh">刷新</button><a class="button primary" href="/vnc/vnc.html?path=vnc%2Fwebsockify" target="_blank" rel="noopener noreferrer">打开浏览器 ↗</a></div>
+      <div class="row"><button id="refresh">刷新</button><button class="primary" id="openDesktop">打开浏览器 ↗</button></div>
     </div>
     <div class="grid">
       <div class="stack">
@@ -121,7 +121,7 @@ dialog::backdrop{background:#0a252b70}
         </section>
         <section>
           <h2>浏览器桌面</h2>
-          <p>noVNC 使用独立密码，用户名为 <code id="username"></code>。退出管理台不会关闭已打开的桌面。</p>
+          <p>登录后点击“打开浏览器”即可进入桌面。单独访问 noVNC 时可使用独立密码，用户名为 <code id="username"></code>。退出管理台不会关闭已打开的桌面。</p>
           <button data-open="password">重设桌面密码</button>
         </section>
       </div>
@@ -192,7 +192,7 @@ async function api(path, method="GET", body) {
   const headers = {Authorization:"Bearer " + token};
   if (body) headers["Content-Type"] = "application/json";
   const response = await fetch("/api/v1/" + path, {
-    method, headers, body:JSON.stringify(body), cache:"no-store", credentials:"omit", redirect:"error"
+    method, headers, body:JSON.stringify(body), cache:"no-store", credentials:path === "desktop" ? "same-origin" : "omit", redirect:"error"
   });
   if (response.status === 401) {
     if (!$("panel").hidden) logout();
@@ -305,6 +305,42 @@ $("loginForm").onsubmit = event => {
     $("login").hidden = true;
     $("panel").hidden = $("logout").hidden = false;
   }, $("loginError"));
+};
+if (location.hash.startsWith("#nhsetup_")) {
+  $("admin").value = location.hash.slice(1);
+  history.replaceState(null, "", "/");
+  $("loginForm").requestSubmit($("loginForm").querySelector("button"));
+}
+const desktopUrl = "/vnc/vnc.html?autoconnect=true&resize=scale&path=vnc%2Fwebsockify";
+if (location.hash.startsWith("#nhweb_desktop_")) {
+  const code = location.hash.slice(1);
+  history.replaceState(null, "", "/");
+  $("login").hidden = true;
+  notify("正在连接浏览器桌面…");
+  fetch("/api/v1/desktop", {
+    method:"POST", headers:{Authorization:"Bearer " + code}, redirect:"error"
+  }).then(response => {
+    if (!response.ok) throw new Error();
+    location.replace(desktopUrl);
+  }).catch(() => {
+    $("notice").hidden = true;
+    $("login").hidden = false;
+    show("loginError", "桌面连接失败，请重新运行 neohive assist。");
+  });
+}
+$("openDesktop").onclick = event => {
+  const tab = window.open("about:blank", "_blank");
+  if (!tab) return notify("请允许此站点打开新标签页。");
+  tab.opener = null;
+  action(event.currentTarget, async () => {
+    try {
+      await api("desktop", "POST");
+      tab.location.replace(desktopUrl);
+    } catch (error) {
+      tab.close();
+      throw error;
+    }
+  });
 };
 $("refresh").onclick = () => action($("refresh"), refresh);
 function reveal(title, value, expires) {

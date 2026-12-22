@@ -261,6 +261,103 @@ function cmd {
 
 function pve { ssh pve-wkyuu }
 
+function sshx {
+    $usage = 'Usage: sshx </path/to/ssh.json> | sshx {create|connect} [/path/to/ssh.json]'
+    $action = $args[0]
+    $file = if ($args[1]) { $args[1] } else { './ssh.json' }
+    if ($args.Count -eq 1 -and $action -like '*.json') {
+        $file = $action
+        $action = 'connect'
+    }
+    if ($args.Count -gt 2) { throw $usage }
+    if ($action -in '-h','--help') { return $usage }
+    if ($action -notin 'create','connect') { throw $usage }
+
+    $ErrorActionPreference = 'Stop'
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($file)
+    $dir = [IO.Path]::GetDirectoryName($path)
+    if ($action -eq 'create') {
+        if (Test-Path -LiteralPath $path) { throw "File already exists: $path" }
+        $null = [IO.Directory]::CreateDirectory($dir)
+        $info = [IO.FileInfo]::new($path)
+        if ($IsWindows) {
+            $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $acl = [Security.AccessControl.FileSecurity]::new()
+            $acl.SetAccessRuleProtection($true, $false)
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner, 'FullControl', 'Allow'))
+            $stream = [IO.FileSystemAclExtensions]::Create($info, 'CreateNew', 'Write', 'None', 4096, 'None', $acl)
+        } else {
+            $options = [IO.FileStreamOptions]::new()
+            $options.Mode = 'CreateNew'
+            $options.Access = 'Write'
+            $options.UnixCreateMode = 'UserRead, UserWrite'
+            $stream = $info.Open($options)
+        }
+        try {
+            $template = [ordered]@{host=''; port=22; user=''; crendential=''; pass=''; jump=''}
+            $bytes = [Text.Encoding]::UTF8.GetBytes(($template | ConvertTo-Json) + [Environment]::NewLine)
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+        return $path
+    }
+
+    $info = Get-Item -LiteralPath $path -Force
+    if ($info -isnot [IO.FileInfo] -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular SSH configuration file: $path"
+    }
+    if ($IsWindows) {
+        $sid = [Security.Principal.SecurityIdentifier]
+        $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = Get-Acl -LiteralPath $path
+        $others = $acl.GetAccessRules($true, $true, $sid) | Where-Object {
+            $_.AccessControlType -eq 'Allow' -and $_.IdentityReference -ne $owner -and
+            $_.IdentityReference.Value -notin 'S-1-5-18','S-1-5-32-544'
+        }
+        if ($acl.GetOwner($sid) -ne $owner -or $others) { throw "Expected a private file owned by you: $path" }
+    } else {
+        $mode = if ($IsMacOS) { stat -f '%u:%Lp' $path } else { stat -c '%u:%a' -- $path }
+        if ($mode -notin "$(id -u):600","$(id -u):400") { throw "Expected a file owned by you (600 or 400): $path" }
+    }
+
+    try {
+        $config = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -AsHashtable -NoEnumerate
+    } catch { throw "Invalid SSH configuration: $path" }
+    if ($config -isnot [Collections.IDictionary]) { throw "Invalid SSH configuration: $path" }
+    foreach ($name in 'host','user','jump','crendential','pass') {
+        if ($config.Contains($name) -and ($config[$name] -isnot [string] -or $config[$name] -match '[\r\n\x00]')) {
+            throw "Invalid SSH configuration field: $name"
+        }
+    }
+    $port = $config.port
+    $key = $config.crendential
+    if (!$config.host -or !$config.user -or (!$key -and !$config.pass) -or
+        ($port -isnot [long] -and $port -isnot [int] -and $port -isnot [double]) -or
+        $port -lt 1 -or $port -gt 65535 -or $port -ne [math]::Floor([double]$port)) {
+        throw "Invalid SSH configuration: $path"
+    }
+    $opts = @('-p', "$port", '-l', $config.user)
+    if ($config.jump) { $opts += @('-J', $config.jump) }
+    if ($key) {
+        if ($key.StartsWith('~/')) { $key = Join-Path $HOME $key.Substring(2) }
+        $key = [IO.Path]::GetFullPath($key, $dir)
+        if (![IO.File]::Exists($key)) { throw "Cannot read private key: $key" }
+        ssh -i $key -o IdentitiesOnly=yes -o PreferredAuthentications=publickey @opts -- $config.host
+        return
+    }
+
+    # Keep the password out of the command line and the parent environment.
+    $start = [Diagnostics.ProcessStartInfo]::new((Get-Command sshpass -CommandType Application).Source)
+    $start.UseShellExecute = $false
+    $start.WorkingDirectory = $PWD.ProviderPath
+    $start.Environment['SSHPASS'] = $config.pass
+    foreach ($arg in @('-e','ssh') + $opts + @('--', $config.host)) { $start.ArgumentList.Add($arg) }
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        $child.WaitForExit()
+        $global:LASTEXITCODE = $child.ExitCode
+    } finally { $child.Dispose() }
+}
+
 function hash { certutil -hashfile $args }
 function tree { & "$TREEPATH/tree.exe" -N -h $args }
 function monitor { & "$SCRCPYPATH/monitor.bat" $args }

@@ -22,7 +22,7 @@ curl --noproxy "*" -fsSk --max-time 3 "https://${gateway}:${NOVNC_PORT}/peer/v1/
     | jq -e '.node_id and .fingerprint' >/dev/null \
     || fail "peer HTTPS identity endpoint is not working"
 
-# noVNC is reachable only behind Basic Auth.
+# noVNC is reachable only with desktop credentials.
 code=$(curl --noproxy "*" -ksS -o /dev/null -w '%{http_code}' --max-time 3 \
     "https://${gateway}:${NOVNC_PORT}/vnc/vnc.html")
 [ "$code" = "401" ] || fail "noVNC entry returned HTTP $code without credentials (expected 401)"

@@ -10,7 +10,6 @@ cd "$SCRIPT_DIR"
 readonly SERVICE="neohive"
 readonly CLI_MODULE="multi_neo.node.cli"
 readonly CONTAINER_PYTHON="/opt/neohive/venv/bin/python"
-readonly INIT_MARKER=".deploy-initialized"
 
 if [ -t 1 ]; then
     C_RESET=$'\033[0m'
@@ -183,23 +182,15 @@ start() {
     docker compose ps "$SERVICE"
 
     local origin="https://$address:${NEOHIVE_PORT:-${NEOHIVE_NOVNC_PORT:-7889}}"
-    printf '  Dashboard: %s/\n  MCP: %s/mcp\n  noVNC: %s/vnc/ (user neohive)\n' "$origin" "$origin" "$origin"
-    if [ ! -f "$INIT_MARKER" ] && [ -t 0 ] && [ -t 1 ]; then
-        local password=""
-        password=$(docker compose exec -T "$SERVICE" cat /data/node/novnc.password 2>/dev/null || true)
-        printf '\n'
-        ok "first deployment"
-        printf '  Dashboard login code (5 min): '
-        node_cli setup-code
-        if [ -n "$password" ]; then
-            printf '  password: %s\n' "$password"
-            warn "This password is shown once. Reset it with ./deploy.sh novnc-password."
-        else
-            warn "Set a noVNC password with ./deploy.sh novnc-password."
-        fi
-        printf '  admin:   ./deploy.sh admin-token\n\n'
-        : >"$INIT_MARKER"
+    if [[ -t 0 && -t 1 ]]; then
+        local code
+        code=$(node_cli setup-code)
+        printf '\n  管理台（点击登录，5 分钟内有效一次，请勿分享）\n  %s/#%s\n' "$origin" "$code"
+        printf '\n  直接打开浏览器    neohive assist\n  查看备用账密      neohive assist --password\n'
+    else
+        printf '  Dashboard: %s/\n' "$origin"
     fi
+    printf '  MCP: %s/mcp\n' "$origin"
 }
 
 cmd_status() {
@@ -343,11 +334,27 @@ cmd_open() {
     if [[ "$host" == 0.0.0.0 ]]; then host=127.0.0.1; fi
     url="https://$host:${NEOHIVE_PORT:-${NEOHIVE_NOVNC_PORT:-7889}}/"
     if [[ "$mode" == assist ]]; then
-        url+="vnc/vnc.html?autoconnect=true&resize=scale&path=vnc%2Fwebsockify"
-        info "Use the desktop on this node. Return to your agent when finished."
-        info "Username: neohive. Run neohive assist --password in your own terminal to see the password."
         if [[ $# == 1 ]]; then
+            printf '用户名：neohive\n密码：'
             docker compose exec -T "$SERVICE" cat /data/node/novnc.password
+            printf '\n'
+        fi
+        if [[ -t 1 || -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" || "$OSTYPE" == darwin* ]]; then
+            local code
+            code=$(node_cli desktop-code)
+            url+="#$code"
+            info "浏览器桌面将自动连接，无需输入账号密码。"
+            if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v xdg-open >/dev/null; then
+                xdg-open "$url" && return 0
+            elif [[ "$OSTYPE" == darwin* ]]; then
+                open "$url" && return 0
+            fi
+            [[ -t 1 ]] || die "请在私人终端运行 neohive assist"
+            info "请打开以下链接，仅限本人使用，90 秒内有效一次。"
+            printf '%s\n' "$url"
+            return 0
+        else
+            url+="vnc/vnc.html?autoconnect=true&resize=scale&path=vnc%2Fwebsockify"
         fi
     elif [[ $# == 1 ]]; then
         node_cli setup-code
