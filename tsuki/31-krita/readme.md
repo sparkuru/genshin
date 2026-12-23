@@ -1,74 +1,127 @@
-# Krita + Wacom（Windows）
+# Krita + Wacom (Windows)
 
-保存本机已经验证过的配置：Krita 5.3.3 便携版、Wacom 6.4.15-1、Intuos BT M（CTL-6100WL，USB `VID_056A&PID_0378`）。安装包不放在本目录，按下面的官方链接自行获取。
+本机用过, 验证过的配置
 
-## 当前配置
+- Krita 5.3.3 便携版 + Wacom 6.4.15-1
+- Intuos BT M (CTL-6100WL), USB `VID_056A&PID_0378`
 
-- Krita 程序：`D:\software\krita\bin\krita.exe`；数位板软件接口为 **Windows Ink / Windows 8+ Pointer**。
-- Wacom 的 **Krita 专用配置**：Windows Ink 开启；靠笔尖的侧键为中键（拖动画布），另一个为擦除（按住擦除，松开返回画笔）。笔尖双击距离已关闭。
-- Windows「笔和触控」中的“按住进行右键单击”已关闭，备份时 `HoldMode=3`。
-- `WTabletServicePro` 为手动启动，USB 数位板到达时自动启动；未配置拔出时停止。该触发器是按上述设备 ID 定制的，换型号需要重新检查。
-- Krita 与 Wacom 的应用专用配置都保存了程序路径。恢复到不同路径时，需在 Wacom 数位板属性中重新为新的 `krita.exe` 建立应用配置，并复查上述侧键和 Windows Ink。
+## 数位板
 
-## 下载和便携版部署
+Krita 的数位板接口选 `Windows Ink / Windows 8+ Pointer`
+
+Wacom 里单独给 `D:\software\krita\bin\krita.exe` 配
+
+- 打开 `Windows Ink`
+- 靠笔尖的侧键设成中键, 拖动画布
+- 另一个设成擦除, 按住擦, 松开回到画笔
+- 关掉笔尖双击距离
+
+Windows 的 `笔和触控` 里关掉 `按住进行右键单击`, 备份时是 `HoldMode=3`
+
+`WTabletServicePro` 手动启动, 插上 USB 数位板自动启动, 没配拔掉时停止
+触发器用的是上面的设备 ID, 换型号得重新看一下
+
+## 下载
+
+这里没放安装包
 
 | 软件 | 官方下载 | 本次使用的 SHA-256 |
 | --- | --- | --- |
 | Krita 5.3.3 Windows x64 ZIP | [KDE 直链](https://download.kde.org/Attic/krita/5.3.3/krita-x64-5.3.3.zip) · [官方校验信息](https://download.kde.org/Attic/krita/5.3.3/krita-x64-5.3.3.zip?mirrorlist) | `87278594fac0267680303280e410578388d606aec5a290f2b0d009909f4254f0` |
 | Wacom 6.4.15-1 Windows 驱动 | [Wacom 直链](https://cdn.wacom.com/u/productsupport/drivers/win/professional/WacomTablet_6.4.15-1.exe) · [版本说明与机型](https://cdn.wacom.com/u/productsupport/drivers/win/professional/releasenotes/Windows_6.4.15.html) | `05e639d68af2f411e9df5c98205fa3e66636eb6a271bbe408c36af4c40efd01c` |
 
-Wacom 的签名发布者为 Wacom Co., Ltd.；可以在 PowerShell 中校验：
+Wacom 的签名发布者是 `Wacom Co., Ltd.`
 
 ```powershell
 Get-FileHash 'E:\download\WacomTablet_6.4.15-1.exe' -Algorithm SHA256
 Get-AuthenticodeSignature 'E:\download\WacomTablet_6.4.15-1.exe' | Format-List Status, SignerCertificate
 ```
 
-下载 ZIP 后，将本目录复制到 Windows，在 PowerShell 中执行：
+驱动得用管理员权限装, 会写到 Windows 系统目录, 跑下载好的签名安装包, 按提示装完重启
+
+看过包里有驱动文件和 Wacom Center, **没断网装过**, 不保证全程都不用联网
+
+## 装 Krita
+
+把这个目录拷到 Windows, 下载好 ZIP, 在 PowerShell 里跑
+
+默认解压到 `D:\software\krita`, 父目录得先建好, 目标目录已存在就不覆盖
+换路径加 `-Destination 'E:\software\krita'`
 
 ```powershell
 .\install-krita.ps1 -ArchivePath 'E:\download\krita-x64-5.3.3.zip'
 ```
 
-脚本校验 ZIP 哈希，将程序解压到 `D:\software\krita`，不改系统 PATH、不创建快捷方式。父目录需先存在；目标若已存在则拒绝覆盖。要使用其他路径，可加 `-Destination 'E:\software\krita'`，恢复 Wacom 后应重新关联该路径。程序本身是便携版，但用户配置仍保存在 Windows 用户目录，需另行备份。
+脚本会校验 ZIP 的 SHA-256, 不改 `PATH`, 不建快捷方式
 
-Wacom 驱动不能像 Krita 一样免安装：在 Windows 上运行下载到本地的签名安装程序，按提示完成安装并重启。已检查过该包包含驱动文件和 Wacom Center 组件；**没有进行断网安装实测**，因此不保证安装过程中的所有步骤都无需联网。安装驱动需要管理员权限，并会写入 Windows 系统位置。
+Krita 是便携版, 配置还在 Windows 用户目录里, 得另外备份
 
-## 备份位置和范围
+## 备份
 
-`snapshots/x/` 导出实际快照，包含：
+`snapshots/x/` 里是本机导出的快照, 约 100 MB, 包含本机路径, 软件使用信息和用户资源
 
-- `krita/local/`：`kritarc`、`kritadisplayrc`，以及存在时的 `kritaopenglrc`。
-- `krita/resources/`：`%APPDATA%\krita` 用户资源和资源数据库，包括笔刷、预设和工作区等；不包括 `.kra` 画作。
-- `wacom/Wacom.wacomprefs`：通过 Wacom 官方工具导出的当前用户配置，包含 Krita 应用关联、侧键、双击和 Windows Ink 设置。
-- `system/settings.json` 和 `system/wacom-trigger.txt`：Windows 笔设置与服务触发器记录。
-- `manifest.json`：逐文件大小和 SHA-256，恢复脚本先验证后执行。
+- `krita/local/`: `kritarc`, `kritadisplayrc`, 有 `kritaopenglrc` 也一起备份
+- `krita/resources/`: `%APPDATA%\krita` 下的笔刷, 预设, 工作区等用户资源和资源数据库, **不含 `.kra` 画作**
+- `wacom/Wacom.wacomprefs`: Wacom 官方工具导出的当前用户配置, 包括 Krita 关联, 侧键, 双击和 Windows Ink
+- `system/settings.json`, `system/wacom-trigger.txt`: Windows 笔设置和服务触发器
+- `manifest.json`: 每个文件的大小和 SHA-256
 
-快照包含本机路径、软件使用信息和用户资源，体积约 100 MB
+## 恢复
 
-## 恢复到 Windows
+把要用的 `snapshots/x/` 拷到 Windows, 装好对应的 Krita 和 Wacom 驱动, 接上数位板
+保存画作, 完全退出 Krita
 
-把所需 `snapshots/x/` 复制到 Windows；安装对应的 Krita 和 Wacom 驱动，连接数位板，并保存画作、完全退出 Krita。
+### Wacom
 
-1. 打开 `C:\Program Files\Tablet\Wacom\PrefUtil.exe`，先在“我的首选项”下备份目标机现有的 Wacom 设置。然后选择“恢复”，选择快照中的 `wacom\Wacom.wacomprefs`。恢复会重启 Wacom 的用户驱动进程；这是 Wacom 官方支持的恢复方式。
-2. 在本目录运行恢复预览，再确认路径无误后实际恢复。回滚目录必须不存在，父目录须已存在：
+用官方工具 `C:\Program Files\Tablet\Wacom\PrefUtil.exe`
+
+先在 `我的首选项` 下备份这台机器原来的设置, 再点 `恢复`, 选快照里的 `wacom\Wacom.wacomprefs`
+恢复时会重启 Wacom 的用户驱动进程
+
+Krita 和 Wacom 的应用专用配置都记了程序路径
+换过路径的话, 恢复后在 `Wacom 数位板属性` 里给新的 `krita.exe` 重新建应用配置, 再看一下侧键和 Windows Ink
+
+### Krita + Windows 笔设置
+
+在本目录跑第一行预览, 看清楚路径再跑第二行
+回滚目录不能已存在, 父目录要先建好
 
 ```powershell
 .\restore-config.ps1 -SnapshotPath '.\snapshots\x' -RollbackDirectory 'E:\tmp\krita-before-restore' -RestoreWindowsPen
 .\restore-config.ps1 -SnapshotPath '.\snapshots\x' -RollbackDirectory 'E:\tmp\krita-before-restore' -RestoreWindowsPen -Apply
 ```
 
-脚本校验清单后恢复 Krita 设置和整个资源目录，并按需恢复 Windows 笔的 `HoldMode`。旧的配置文件保存在指定回滚目录的 `local/`；旧资源目录会原地改名，确切位置记录在回滚目录的 `resources.json`。恢复失败时脚本尝试撤销已经完成的 Krita 改动。Windows 笔设置如未立即生效，可注销或重启后检查。
+脚本先校验 `manifest.json`, 再恢复 Krita 配置和整个资源目录
+恢复失败会尝试撤销已经做过的 Krita 改动
 
-3. 如需恢复 USB 按需启动，在**管理员 PowerShell** 中先预览，再应用：
+- 旧配置放回滚目录的 `local/`
+- 旧资源目录原地改名, 路径记在回滚目录的 `resources.json`
+
+`-RestoreWindowsPen` 恢复 `HoldMode`, 没马上生效就注销或重启再看
+
+不想用脚本恢复注册表也可以手动关
+
+`Win+R` -> `control /name Microsoft.PenAndTouch` -> `笔选项` -> `按住` -> `设置` -> 取消勾选 `启用按住进行右键单击`
+
+### 插上数位板再启动服务
+
+要恢复这个触发器的话, 在**管理员 PowerShell** 里先预览, 再应用
 
 ```powershell
 .\wacom-usb-trigger.ps1
 .\wacom-usb-trigger.ps1 -Apply
 ```
 
-它仅接受没有触发器或已存在同一触发器的服务；如果已有其他触发器则拒绝覆盖。它不会重启服务，也不添加拔出时停止的触发器。可用 `sc.exe qtriggerinfo WTabletServicePro` 和 `Get-Service WTabletServicePro` 核对。
+服务没配触发器或已经是同一个才行, 有别的触发器就不覆盖
+不会重启服务, 也不会加拔掉时停止的触发器
 
-4. 重新打开 Krita，测试小圈和笔压、侧键拖动画布、按住擦除及松开恢复画笔。如果数位板插入之前 Krita 已经打开而未收到笔压，保存画作并重新打开 Krita。
+```powershell
+sc.exe qtriggerinfo WTabletServicePro
+Get-Service WTabletServicePro
+```
 
-如不恢复 Windows 注册表设置，也可按 `Win+R`，运行 `control /name Microsoft.PenAndTouch`，在“笔选项 → 按住 → 设置”中取消“启用按住进行右键单击”。
+---
+
+重新打开 Krita, 画几个小圈试试笔压, 侧键拖动画布, 按住擦除, 松开回到画笔
+
+先开了 Krita 才插数位板, 没笔压的话, 保存画作再重开 Krita

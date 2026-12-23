@@ -1,14 +1,17 @@
 
 paste this
 
-```
+```text
 Help me understand and set up Herdr. Read https://herdr.dev/agent-guide.md first, then walk me through it step by step.
 ```
 
-usage:
+## usage
 
 ```bash
-$ ./install-herdr.sh --path /home/wkyuu/cargo/bin/herdr --force
+./install-herdr.sh --path /home/wkyuu/cargo/bin/herdr --force
+```
+
+```text
   % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
                                  Dload  Upload   Total   Spent    Left  Speed
 100  3085  100  3085    0     0   9862      0 --:--:-- --:--:-- --:--:--  9887
@@ -36,22 +39,20 @@ herdr installation complete
   Command: /home/wkyuu/.local/bin/herdr
 ```
 
-## Manage configuration
+## sync config
 
-Edit `sync.config.json` and run:
+Python 3.11+, edit `sync.config.json` and run
 
 ```bash
 ./sync.sh --force
 ```
 
-The script updates the marked section of the Herdr configuration and preserves
-other settings. It saves a private backup in a `herdr-config-backup-*`
-directory under the system temporary directory. An existing configuration is
-only changed with `--force`; an unchanged configuration can be synced without it.
-The script requires Python 3.11 or newer and uses `HERDR_CONFIG_PATH`, then
-`XDG_CONFIG_HOME`, then `~/.config/herdr/config.toml` to locate the config.
-Symbolic-link targets are rejected.
+only the marked section changes. drop `--force` if the config is new or already matches
 
-The managed `terminal.kitty_graphics = false` applies to all programs in the
-affected Herdr server. Restart the affected server or reconnect its client, then
-restart Codex, to apply the change. The sync script never restarts Herdr.
+- config lookup: `HERDR_CONFIG_PATH` -> `XDG_CONFIG_HOME` -> `~/.config/herdr/config.toml`
+- no symlink targets
+- backup: a private `herdr-config-backup-*` directory under the system temp directory
+
+`terminal.kitty_graphics = false` affects **every program** on that Herdr server
+
+`./sync.sh` won't restart Herdr. restart the server or reconnect its client, then restart Codex

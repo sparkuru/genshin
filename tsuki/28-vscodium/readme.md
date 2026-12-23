@@ -1,25 +1,24 @@
 # VSCodium
 
-`unix-vscodium.sh` manages VSCodium on Linux, `windows-vscodium.ps1` on Windows, and `mac-vscodium.sh` on Apple Silicon macOS.
+Settings, keybindings and the extension list live in `config/`
 
-Configuration and extension lists stay in `config/`.
+- `local sync`: repo -> local
+- `repo sync`: local -> repo
 
-| Command | Behavior |
+Sync everything or pick one target at a time
+
+| Command | What it does |
 | --- | --- |
-| `install` | Install VSCodium from a supplied platform archive |
-| `upgrade` (Windows, macOS) | Download and verify the latest stable VSCodium ZIP, then replace the installed application with a backup |
-| `remove` | Remove the selected VSCodium installation |
-| `local sync` | Synchronize settings, keybindings, and extensions from repository to local |
-| `repo sync` | Synchronize settings, keybindings, and extensions from local to repository |
-| `local sync settings` / `repo sync settings` | Synchronize only `settings.json` in the selected direction |
-| `local sync keybindings` / `repo sync keybindings` | Synchronize only `keybindings.json` in the selected direction |
-| `local sync extensions` | Install extensions listed in `config/extensions.txt` |
-| `repo sync extensions` | Replace `config/extensions.txt` with sorted, unique installed extension IDs |
-| `sync` / `sync setting` (Windows legacy aliases) | Synchronize everything / settings and keybindings from repository to local |
-| `sync extension` / `sync extension -Export` (Windows legacy aliases) | Install extensions / export installed IDs |
-| `update extensions` | Check Open VSX and manually install newer or missing extensions (Windows also accepts `update extension`) |
+| `install` | Install from a local archive |
+| `upgrade` (Windows, macOS) | Download and verify the latest stable ZIP, back up the old app and replace it |
+| `remove` | Remove the selected installation |
+| `local sync settings` / `repo sync settings` | Just `settings.json` |
+| `local sync keybindings` / `repo sync keybindings` | Just `keybindings.json` |
+| `local sync extensions` | Install missing IDs from `config/extensions.txt`, keep extra local extensions |
+| `repo sync extensions` | Replace `config/extensions.txt` with sorted, unique installed IDs. No extensions installed? This writes an empty file |
+| `update extensions` | Check Open VSX and install newer or missing extensions. Windows also accepts `update extension` |
 
-Unix usage:
+## Linux
 
 ```bash
 bash ./unix-vscodium.sh install --archive /tmp/VSCodium-linux-x64.tar.gz --path ~/cargo/bin/vscodium
@@ -40,9 +39,19 @@ bash ./unix-vscodium.sh update extensions
 bash ./unix-vscodium.sh remove --path ~/cargo/bin/vscodium
 ```
 
-The Linux installer creates `~/.local/bin/codium` and a desktop entry. `local sync` links settings and keybindings from the current repository into `${XDG_CONFIG_HOME:-~/.config}/VSCodium/User/`. `repo sync` copies local files into the current repository, dereferencing source links and replacing destination links rather than writing through them. Existing matching local links are left in place; repository links are materialized before linking local files to prevent cycles. Replaced files and links are retained as `/tmp/vscodium-<filename>.backup.*`, and each backup path is printed. Each settings target is independent. Extension installation keeps additional local extensions; exporting replaces the repository list, including with an empty list when none are installed. Use `CODIUM_BIN` to select another CLI. The updater defaults to `~/.vscode-oss/extensions`; use `--extensions-dir DIR` to override it.
+`install` creates `~/.local/bin/codium` and a desktop entry
 
-macOS usage (Apple Silicon):
+- `local sync` links settings and keybindings from this repo into `${XDG_CONFIG_HOME:-~/.config}/VSCodium/User/`
+    - Keep matching local links. Turn repo links into regular files first to avoid cycles
+- `repo sync` copies the files back, following source links and replacing destination links without writing through them
+- Check the output for each backup: `/tmp/vscodium-<filename>.backup.*` for replaced files and links
+
+Set `CODIUM_BIN` to pick another CLI. The updater uses `~/.vscode-oss/extensions` unless you pass `--extensions-dir DIR`
+
+## macOS (Apple Silicon)
+
+Install, upgrade and extension updates need Python 3 + the standard macOS command-line tools.
+Close VSCodium before replacing or removing the app
 
 ```bash
 bash ./mac-vscodium.sh install --archive ~/Downloads/VSCodium-darwin-arm64.zip
@@ -59,13 +68,40 @@ bash ./mac-vscodium.sh update extensions
 bash ./mac-vscodium.sh remove
 ```
 
-On Apple Silicon macOS, `install` accepts an arm64 VSCodium ZIP and defaults to `/Applications/VSCodium.app`; use `--path APP` to select a different application bundle. `install --force` keeps the previous application as a sibling backup. `upgrade` selects the latest stable arm64 ZIP, verifies its SHA-256, version, and architecture, and retains the old application as a backup. `upgrade --check` only checks for an update. `remove` moves the app to a restorable sibling backup. Close VSCodium before replacing or removing its app bundle. A sibling `codium-portable-data` directory is preserved.
+### app
 
-By default, macOS `local sync` copies settings and keybindings into `~/Library/Application Support/VSCodium/User/`, and `repo sync` copies them back into the repository. Differing destination files and symbolic links are backed up in a unique temporary directory before replacement; matching files are left untouched. Add `--link` to a local settings or keybindings sync to use symbolic links instead of copies. These links share changes with the repository and depend on its location. The shared configuration is otherwise copied unchanged, including its Linux-specific paths and literal keyboard modifiers.
+- `install`: arm64 ZIP -> `/Applications/VSCodium.app`, or pass `--path APP`
+- `install --force`: keep the old app next to the new one as a backup
+- `upgrade --check`: check only
+- `upgrade`: verify SHA-256, version and architecture of the latest stable arm64 ZIP, keep the old app as a backup
+- `remove`: move the app to a backup in the same directory. Move it back to restore
 
-Extension sync installs missing IDs from `config/extensions.txt`, keeps additional extensions, and verifies the result. Extensions explicitly reported as absent from the gallery are skipped; other failures produce a nonzero exit status after the remaining IDs are attempted. Export replaces the repository list, including with an empty list when none are installed. `update extensions` checks Open VSX for `darwin-arm64` or universal packages, validates each VSIX, and restores the previous extension files and index if installation fails; `--check` reports available updates without installing them. Use `--user-dir DIR`, `--extensions-dir DIR`, or `--codium-bin FILE` (or `CODIUM_BIN`) to select different locations. The script detects `codium-portable-data` next to the selected app and uses its settings and extensions; VSCodium itself overrides a custom extension directory in portable mode. Application installation, upgrades, and extension updates require Python 3 in addition to the standard macOS command-line tools. Run `bash tests/mac-vscodium.sh` on Apple Silicon macOS to exercise these operations with isolated fixtures.
+If the app has a sibling `codium-portable-data` directory, the script uses its settings and extensions and keeps it intact.
+In portable mode VSCodium itself overrides a custom extension directory
 
-Windows usage (PowerShell 5.1 or newer):
+To change paths, use `--user-dir DIR`, `--extensions-dir DIR`, `--codium-bin FILE` or `CODIUM_BIN`
+
+### sync
+
+`local sync` copies settings and keybindings to `~/Library/Application Support/VSCodium/User/`, `repo sync` copies them back.
+The Linux paths and literal keyboard modifiers come along as-is
+
+Matching files stay put. Differing destination files and symlinks go into a unique temp directory before replacement
+
+Add `--link` when syncing settings or keybindings locally to edit the repo files directly through symlinks.
+Move the repo and the links break
+
+`local sync extensions` verifies the install. If the gallery explicitly reports an ID as missing, skip it.
+Other failures give a nonzero exit status after trying the remaining IDs
+
+`update extensions` looks for `darwin-arm64` or universal packages
+
+Run `bash tests/mac-vscodium.sh` on Apple Silicon macOS to test with isolated fixtures
+
+## Windows (PowerShell 5.1+)
+
+Close this copy of VSCodium before replacing, upgrading or removing it.
+Use `-WhatIf` to preview changes without writing files or installing extensions
 
 ```powershell
 .\windows-vscodium.ps1 install -Archive C:\Downloads\VSCodium-win32-x64.zip
@@ -82,20 +118,78 @@ Windows usage (PowerShell 5.1 or newer):
 .\windows-vscodium.ps1 remove -Path C:\Apps\VSCodium
 ```
 
-Windows installation uses a supplied ZIP and defaults to `%APPDATA%\Apps\VSCodium` in portable mode. Use `-Path` for another installation directory. `install -Force` retains the old installation as a timestamped backup and copies its portable data into the replacement. `remove` moves the installation to a timestamped backup; move that backup back to its original path to restore it. Close that installation before replacing or removing it.
+### install / remove
 
-Windows `upgrade` uses the [official VSCodium GitHub releases](https://github.com/VSCodium/vscodium/releases/latest) and defaults to the same `%APPDATA%\Apps\VSCodium` directory. It detects the installed application's architecture, downloads the matching ZIP into a unique `%TEMP%\vscodium-upgrade-*` directory, verifies SHA-256, extracts and verifies the new application there, and then replaces the installation. Portable settings and extensions in `data` are preserved, the old installation is retained as a timestamped backup, and temporary downloads are cleaned up after success. File operations retry Windows sharing and lock violations up to four times with short delays. Failures report the operation and target, and retain the download and staging directories for diagnosis or a manual `install -Archive ZIP -Force` retry. A cleanup failure after successful replacement produces a warning rather than reporting that the upgrade failed. If the installed version is already current or newer, it skips the download. Close VSCodium before running `upgrade`; use `upgrade -WhatIf` to preview the available upgrade without downloading or replacing files.
+`install` uses a local ZIP, portable by default in `%APPDATA%\Apps\VSCodium`. Change the directory with `-Path`
 
-Windows uses the same `local sync` / `repo sync` commands and independent targets as Unix. By default, `local sync` copies settings and keybindings from the repository into regular local files, and `repo sync` copies local content into regular repository files. These copies require no symbolic link creation privileges. Existing destination links are backed up and replaced rather than written through, so running the default `local sync` also converts previously linked local settings into independent files. Replaced files and links are moved to unique `%TEMP%\vscodium-<filename>.backup.*` paths, which are printed. Unchanged regular files are left in place.
+- `install -Force`: keep a timestamped backup, copy the old portable data into the new installation
+- `remove`: move the installation to a timestamped backup. Move it back to the original path to restore
 
-Add `-Link` to `local sync`, `local sync settings`, or `local sync keybindings` to share repository configuration through symbolic links instead. This mode requires PowerShell 7 with Windows Developer Mode enabled, or an administrator PowerShell session (see [New-Item symbolic link requirements](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.management/new-item#example-7-create-a-symbolic-link-to-a-file-or-folder)). Changes through local links affect repository files immediately, and moving or deleting the repository breaks those links. Link creation is staged before replacing existing local files, so a privilege failure preserves the originals. Repository source links are materialized first to prevent cycles, and matching local links are left in place. `-Link` is rejected for repository exports and extension-only targets.
+### upgrade
 
-Windows extension synchronization retains additional local extensions, leaves already installed IDs in place (including private extensions), and attempts every missing ID; an empty list is valid. If the CLI explicitly reports that an extension was not found in the configured gallery, synchronization warns and skips it without failing, noting that a private extension may need manual VSIX installation. Other installation errors and verification failures still result in exit code 1 after the remaining IDs are attempted. The final summary reports installed and skipped counts. Exporting writes sorted, unique IDs, including an empty file when none are installed, and backs up a changed repository list. The old `sync`, `sync setting`, and `sync extension [-Export]` commands remain aliases for these behaviors; `sync` and `sync setting` also accept `-Link`.
+Same default path, `%APPDATA%\Apps\VSCodium`.
+Run `upgrade -WhatIf` to see what's available without downloading or replacing anything
 
-CLI lookup and portable-directory detection are shared with extension synchronization and updates. Use `-CodiumBin 'C:\path\to\VSCodium\bin\codium.cmd'` to select an installation, `-UserDir DIR` for a settings directory, or `-ExtensionsDir DIR` for an extension directory. `-WhatIf` previews changes without writing files or installing extensions.
+1. Check [official VSCodium GitHub releases](https://github.com/VSCodium/vscodium/releases/latest). Already on this version or newer? Skip the download
+2. Detect the installed app's architecture, download the matching ZIP into a unique `%TEMP%\vscodium-upgrade-*` directory
+3. Verify SHA-256, extract and verify the app there, then replace the installation
+4. Keep a timestamped backup and preserve portable settings and extensions in `data`. Clean up temporary downloads on success
 
-The supplied settings disable automatic extension updates (`extensions.autoUpdate: "off"`, `extensions.autoCheckUpdates: false`). Run `update extensions` on Unix or macOS, or `update extension` on Windows, to update manually. All three compare actual installed versions, validate VSIX identity, verify the installed version, and restore previous extension files and the index if installation fails. Incompatible versions are skipped. Unavailable extensions are reported while the remaining entries are checked, with exit code 1 when any are unavailable. Windows and macOS also continue past other per-extension failures; Linux stops if installation fails. Updates never downgrade installed versions. Reload VSCodium after updating.
+Sharing or lock violations get up to four retries with short delays
 
-The Windows updater selects `win32-x64`, `win32-arm64`, or `win32-ia32` packages according to VSCodium's architecture, falling back to universal packages when the requested platform is absent. It also validates the VSIX target platform. Portable installations use `data/extensions`; standard installations use `~/.vscode-oss/extensions` or `VSCODE_EXTENSIONS`.
+If it fails, check the operation and target in the error. The download and staging directories stay around for debugging or a manual `install -Archive ZIP -Force` retry.
+A cleanup warning after replacement still means the upgrade succeeded
 
-`config/extensions.txt` is the source of truth. The Linux updater reconciles `config/extensions.json` with that list, preserving known URLs and versions, removing deleted IDs, and adding new IDs; `--check` leaves it untouched. The Windows and macOS updaters leave the shared Linux version manifest untouched.
+### sync
+
+By default both directions copy settings and keybindings into regular files. No symlink privileges needed
+
+Destination links get backed up and replaced, so running `local sync` again without `-Link` gives you independent files.
+Unchanged regular files stay put. Check the output for each backup: `%TEMP%\vscodium-<filename>.backup.*`
+
+To edit the repo files directly, add `-Link` to `local sync`, `local sync settings` or `local sync keybindings`.
+Moving or deleting the repo breaks the links
+
+- Use PowerShell 7 + Windows Developer Mode, or run PowerShell as administrator ([New-Item symbolic link requirements](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.management/new-item#example-7-create-a-symbolic-link-to-a-file-or-folder))
+- Turn repo source links into regular files first to avoid cycles, keep matching local links
+- Create links before replacing local files so a permissions error leaves the originals intact
+- No `-Link` for exports or extension-only sync
+
+Old aliases still work
+
+- `sync`: repo -> local, all targets
+- `sync setting`: repo -> local, settings + keybindings. Both this and `sync` accept `-Link`
+- `sync extension [-Export]`: install extensions, or export installed IDs with `sync extension -Export`
+
+### extensions
+
+Sync and updates use the same CLI lookup and portable directory detection
+
+- `-CodiumBin 'C:\path\to\VSCodium\bin\codium.cmd'` to pick an installation
+- `-UserDir DIR` for settings
+- `-ExtensionsDir DIR` for extensions. Portable installs use `data/extensions`, standard installs use `~/.vscode-oss/extensions` or `VSCODE_EXTENSIONS`
+
+`local sync extensions` leaves installed IDs alone, including private ones, and tries every missing ID. An empty list is fine
+
+If the CLI explicitly says the configured gallery can't find an extension, warn and skip it without failing.
+For a private extension you may have to install the VSIX manually
+
+Other install or verification errors give exit code 1 after trying the remaining IDs. Check the summary for installed and skipped counts.
+`repo sync extensions` backs up the repo list if it changes
+
+The updater picks `win32-x64`, `win32-arm64` or `win32-ia32` based on VSCodium's architecture, falls back to universal packages and checks the VSIX target platform
+
+## update extensions
+
+Auto updates are off in the shared settings: `extensions.autoUpdate: "off"`, `extensions.autoCheckUpdates: false`
+
+Run `update extensions` on Linux or macOS, `update extension` on Windows. Reload VSCodium afterwards.
+To just check, add `--check` on macOS or Linux, `-Check` on Windows
+
+- Compare actual installed versions, skip incompatible versions, never downgrade
+- Check the VSIX identity and verify the installed version. If installation fails, restore the previous extension files and index
+- Report unavailable extensions, check the rest and exit with code 1 if any were unavailable
+- Windows and macOS keep going after other per-extension failures too. Linux stops on install failure
+
+Edit `config/extensions.txt`. The Linux updater adds new IDs to `config/extensions.json`, removes deleted ones and keeps known URLs and versions.
+`--check` leaves the manifest alone, as do the Windows and macOS updaters
