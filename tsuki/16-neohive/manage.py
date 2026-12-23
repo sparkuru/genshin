@@ -72,7 +72,7 @@ async def probe(*, verify_browser: bool) -> int:
         ClientSession(*streams) as session,
     ):
         await session.initialize()
-        print("✓ MCP initialize")
+        print("✓ MCP initialize (fresh connection, existing client sessions not tested)")
         page = await session.list_tools()
         count = len(page.tools)
         while page.nextCursor:

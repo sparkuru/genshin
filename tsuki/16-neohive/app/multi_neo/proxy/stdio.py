@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import anyio
-from anyio.abc import TaskGroup
+import httpx2
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.stdio import stdio_server
@@ -22,13 +25,15 @@ from mcp.shared.inbound import (
 )
 from mcp.shared.message import ClientMessageMetadata, SessionMessage
 from mcp.types import (
+    ErrorData,
     JSONRPCError,
-    JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
 )
 from mcp_types import PROTOCOL_VERSION_META_KEY
+
+from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
 from multi_neo.config import load_settings
 
@@ -81,6 +86,8 @@ class RelayState:
     """Track the proxy's private heartbeat so it never reaches the MCP host."""
 
     def __init__(self) -> None:
+        self.stale = False
+        self.pending: set[int | str] = set()
         self.initialized = anyio.Event()
         self.heartbeat_id: str | None = None
         self.heartbeat_done: anyio.Event | None = None
@@ -107,33 +114,9 @@ def _set_http_metadata(request: JSONRPCRequest, message: SessionMessage) -> None
     message.metadata = ClientMessageMetadata(headers=headers)
 
 
-async def forward_downstream(
-    source: MemoryObjectReceiveStream[SessionMessage | Exception],
-    destination: MemoryObjectSendStream[SessionMessage],
-    task_group: TaskGroup,
-    state: RelayState,
-) -> None:
-    try:
-        async for message in source:
-            if isinstance(message, Exception):
-                raise message
-            root = _message_root(message)
-            if isinstance(root, JSONRPCRequest):
-                _set_http_metadata(root, message)
-            await destination.send(message)
-            if (
-                isinstance(root, JSONRPCNotification)
-                and root.method == "notifications/initialized"
-            ):
-                state.initialized.set()
-    finally:
-        task_group.cancel_scope.cancel()
-
-
 async def forward_upstream(
     source: MemoryObjectReceiveStream[SessionMessage | Exception],
     destination: MemoryObjectSendStream[SessionMessage],
-    task_group: TaskGroup,
     state: RelayState,
 ) -> None:
     try:
@@ -143,6 +126,7 @@ async def forward_upstream(
             root = _message_root(message)
             if (
                 isinstance(root, (JSONRPCResponse, JSONRPCError))
+                and state.heartbeat_id is not None
                 and root.id == state.heartbeat_id
             ):
                 if isinstance(root, JSONRPCError):
@@ -150,30 +134,40 @@ async def forward_upstream(
                 if state.heartbeat_done is not None:
                     state.heartbeat_done.set()
                 continue
+            if isinstance(root, JSONRPCError) and root.error.message in {
+                "Server returned an error response",
+                "Session terminated",
+            }:
+                state.stale = True
             await destination.send(message)
+            if isinstance(root, (JSONRPCResponse, JSONRPCError)):
+                state.pending.discard(root.id)
+        if state.pending:
+            raise ConnectionError("upstream closed with requests pending")
     finally:
-        task_group.cancel_scope.cancel()
+        state.stale = True
 
 
 async def keep_session_alive(
     destination: MemoryObjectSendStream[SessionMessage], state: RelayState
 ) -> None:
     await state.initialized.wait()
-    while True:
+    while not state.stale:
         await anyio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+        if state.stale:
+            return
         state.heartbeat_id = f"neohive-proxy-ping-{uuid.uuid4().hex}"
         state.heartbeat_done = anyio.Event()
         state.heartbeat_error = None
         ping = JSONRPCRequest(jsonrpc="2.0", id=state.heartbeat_id, method="ping")
-        await destination.send(SessionMessage(JSONRPCMessage(ping)))
         with anyio.move_on_after(HEARTBEAT_TIMEOUT_SECONDS) as timeout:
+            await destination.send(SessionMessage(ping))
             await state.heartbeat_done.wait()
-        if timeout.cancel_called:
-            print("neohive proxy: MCP heartbeat timed out", file=sys.stderr)
-            await state.heartbeat_done.wait()
-        if state.heartbeat_error is not None:
+        if timeout.cancel_called or state.heartbeat_error is not None:
+            state.stale = True
+            reason = "timed out" if timeout.cancel_called else "failed"
             print(
-                "neohive proxy: MCP heartbeat failed; a new connection may be required",
+                f"neohive proxy: heartbeat {reason}, reconnect on next request",
                 file=sys.stderr,
             )
             return
@@ -181,79 +175,206 @@ async def keep_session_alive(
         state.heartbeat_done = None
 
 
-async def run_proxy() -> None:
-    import httpx2
+TokenIssuer = Callable[[], Awaitable[str]]
 
-    settings = load_settings()
-    token = _agent_token()
-    base_url = f"http://{settings.local_host}:{settings.local_port}"
-    timeout = httpx2.Timeout(connect=5.0, read=None, write=30.0, pool=30.0)
+
+async def _log_http_failure(response: httpx2.Response) -> None:
+    """Preserve the status the MCP transport otherwise maps to -32603."""
+    if response.is_error:
+        request = response.request
+        method = request.headers.get(MCP_METHOD_HEADER, request.method)
+        print(f"neohive proxy: {method} HTTP {response.status_code}", file=sys.stderr)
+
+
+def _stateless(message: SessionMessage) -> bool:
+    """Versioned requests need no initialize/initialized exchange on reconnect."""
+    request = _message_root(message)
+    if not isinstance(request, JSONRPCRequest):
+        return False
+    meta = (request.params or {}).get("_meta")
+    version = meta.get(PROTOCOL_VERSION_META_KEY) if isinstance(meta, dict) else None
+    return isinstance(version, str) and version in MODERN_PROTOCOL_VERSIONS
+
+
+@asynccontextmanager
+async def _connection(
+    base_url: str,
+    constraints: dict[str, Any],
+    issue_token: TokenIssuer | None,
+) -> AsyncIterator[tuple[Any, Any, float]]:
+    """Keep credentials scoped to one upstream connection."""
+    token = await issue_token() if issue_token else _agent_token()
     async with httpx2.AsyncClient(
         base_url=base_url,
         headers={"Authorization": f"Bearer {token}"},
-        timeout=timeout,
+        timeout=httpx2.Timeout(connect=5.0, read=None, write=30.0, pool=30.0),
         trust_env=False,
         follow_redirects=False,
+        event_hooks={"response": [_log_http_failure]},
     ) as client:
-        response = await client.post("/local/v1/resources", json=_constraints())
-        if response.status_code >= 400:
-            raise RuntimeError(
-                f"the node refused the connection request: HTTP {response.status_code} "
-                f"{response.text}"
-            )
-        resource = response.json()
-        connection_id = resource["connection_id"]
-        connection_token = resource["connection_token"]
-        mcp_path = resource["mcp_path"]
-        target = resource.get("target") or {}
-        print(
-            "neohive proxy: connected to "
-            f"{target.get('name', target.get('node_id', 'unknown Neo'))}",
-            file=sys.stderr,
+        response = await client.post(
+            "/local/v1/resources", json=constraints, timeout=15.0
         )
-        client.headers["Authorization"] = f"Bearer {connection_token}"
+        if response.status_code >= 400:
+            reason = {
+                401: "expired or invalid credentials",
+                403: "access denied",
+                503: "target node unavailable",
+            }.get(response.status_code, "resource request refused")
+            raise RuntimeError(f"{reason} (HTTP {response.status_code})")
+        resource = response.json()
+        client.headers["Authorization"] = f"Bearer {resource['connection_token']}"
         try:
-            async with (
-                streamable_http_client(
-                    base_url + mcp_path,
-                    http_client=client,
-                    terminate_on_close=False,
-                ) as (upstream_read, upstream_write),
-                stdio_server() as (stdin_stream, stdout_stream),
-                stdout_stream,  # Release the SDK writer when stdin reaches EOF.
-                anyio.create_task_group() as group,
+            target = resource["target"]
+            if (
+                constraints.setdefault("node_id", target["node_id"])
+                != target["node_id"]
             ):
-                state = RelayState()
-                group.start_soon(
-                    forward_downstream,
-                    stdin_stream,
-                    upstream_write,
-                    group,
-                    state,
-                )
-                group.start_soon(
-                    forward_upstream,
-                    upstream_read,
-                    stdout_stream,
-                    group,
-                    state,
-                )
-                group.start_soon(keep_session_alive, upstream_write, state)
+                raise RuntimeError("refusing unexpected target node")
+            print(f"neohive proxy: connected to {target['name']}", file=sys.stderr)
+            async with streamable_http_client(
+                base_url + resource["mcp_path"],
+                http_client=client,
+                terminate_on_close=False,
+            ) as (reader, writer):
+                yield reader, writer, resource["expires_at"]
         finally:
             try:
                 await client.delete(
-                    f"/local/v1/connections/{connection_id}", timeout=5.0
+                    f"/local/v1/connections/{resource['connection_id']}", timeout=5.0
                 )
-            except Exception as exc:  # noqa: BLE001 - cleanup is best effort
-                print(f"neohive proxy: connection cleanup failed: {exc}", file=sys.stderr)
+            except httpx2.HTTPError:
+                print("neohive proxy: connection cleanup failed", file=sys.stderr)
 
 
-def main() -> int:
+async def _restore(reader: Any, writer: Any, handshake: list[SessionMessage]) -> None:
+    """Replay only the host handshake and consume its private reply."""
+    initial = _message_root(handshake[0])
+    if not isinstance(initial, JSONRPCRequest) or initial.method != "initialize":
+        raise RuntimeError("invalid MCP handshake")
+    with anyio.fail_after(15):
+        await writer.send(handshake[0])
+        reply = await reader.receive()
+        if isinstance(reply, Exception):
+            raise reply
+        root = _message_root(reply)
+        if not isinstance(root, JSONRPCResponse) or root.id != initial.id:
+            raise RuntimeError("upstream reinitialization failed")
+        await writer.send(handshake[1])
+
+
+async def _relay(
+    source: MemoryObjectReceiveStream[SessionMessage | Exception],
+    output: MemoryObjectSendStream[SessionMessage],
+    reader: Any,
+    writer: Any,
+    expiry: float,
+    handshake: list[SessionMessage],
+    message: SessionMessage,
+    state: RelayState,
+) -> SessionMessage | None:
+    """Return the first unsent request when the upstream needs replacing."""
+    if handshake:
+        await _restore(reader, writer, handshake)
+        state.initialized.set()
+    async with anyio.create_task_group() as group:
+        group.start_soon(forward_upstream, reader, output, state)
+        group.start_soon(keep_session_alive, writer, state)
+        try:
+            while True:
+                root = _message_root(message)
+                if isinstance(root, JSONRPCRequest):
+                    _set_http_metadata(root, message)
+                    state.pending.add(root.id)
+                    if root.method == "initialize":
+                        handshake[:] = [message]
+                if (
+                    isinstance(root, JSONRPCNotification)
+                    and root.method == "notifications/initialized"
+                ):
+                    handshake[1:] = [message]
+                    state.initialized.set()
+                await writer.send(message)
+                incoming = await source.receive()
+                if isinstance(incoming, Exception):
+                    raise incoming
+                message = incoming
+                if (
+                    (len(handshake) == 2 or (not handshake and _stateless(message)))
+                    and not state.pending
+                    and isinstance(_message_root(message), JSONRPCRequest)
+                    and (state.stale or time.time() >= expiry - 2)
+                ):
+                    return message
+        except anyio.EndOfStream:
+            return None
+        finally:
+            group.cancel_scope.cancel()
+
+
+async def _report_failure(
+    output: MemoryObjectSendStream[SessionMessage], ids: set[int | str]
+) -> None:
+    """Resolve interrupted calls without risking duplicate browser actions."""
+    for request_id in ids:
+        await output.send(
+            SessionMessage(
+                JSONRPCError(
+                    jsonrpc="2.0",
+                    id=request_id,
+                    error=ErrorData(
+                        code=-32000,
+                        message="NeoHive connection lost. Check the page before repeating any action.",
+                    ),
+                )
+            )
+        )
+
+
+async def run_proxy(issue_token: TokenIssuer | None = None) -> None:
+    """Keep stdio open across upstream lease changes."""
+    settings = load_settings()
+    base_url = f"http://{settings.local_host}:{settings.local_port}"
+    constraints = _constraints()
+    handshake: list[SessionMessage] = []
+    async with stdio_server() as (source, output), output:
+        async for message in source:
+            if isinstance(message, Exception):
+                raise message
+            while message is not None:
+                state = RelayState()
+                if not handshake and _stateless(message):
+                    state.pending.add(_message_root(message).id)
+                try:
+                    async with _connection(
+                        base_url, constraints, issue_token
+                    ) as upstream:
+                        message = await _relay(
+                            source, output, *upstream, handshake, message, state
+                        )
+                except Exception as exc:
+                    if len(handshake) != 2 and (handshake or not _stateless(message)):
+                        raise
+                    print(f"neohive proxy: {_describe(exc)}", file=sys.stderr)
+                    root = _message_root(message)
+                    if (
+                        handshake
+                        and not state.initialized.is_set()
+                        and isinstance(root, JSONRPCRequest)
+                    ):
+                        state.pending.add(root.id)
+                    await _report_failure(output, state.pending)
+                    break
+            else:
+                return
+
+
+def main(issue_token: TokenIssuer | None = None) -> int:
     try:
-        anyio.run(run_proxy)
+        anyio.run(run_proxy, issue_token)
     except KeyboardInterrupt:
         return 130
-    except Exception as exc:  # noqa: BLE001 - report the relay failure to the host
+    except Exception as exc:
         return _fail(_describe(exc))
     return 0
 

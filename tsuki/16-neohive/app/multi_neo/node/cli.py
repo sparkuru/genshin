@@ -352,16 +352,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "proxy":
         from multi_neo.proxy.stdio import main as proxy_main
 
-        if args.issue_once:
-            try:
-                issued = _run_admin(
-                    settings, "POST", "/api/v1/tokens",
-                    {"name": "deploy-mcp", "once": True, "ttl_seconds": 3600},
-                )
-            except (RuntimeError, OSError, ValueError) as exc:
-                return _error(str(exc))
-            os.environ["NEOHIVE_AGENT_TOKEN"] = issued["token"]
-        return proxy_main()
+        async def issue_token() -> str:
+            """Issue a fresh single-use token for each local deployment connection."""
+            issued = await _admin_request(
+                settings, "POST", "/api/v1/tokens",
+                {"name": "deploy-mcp", "once": True, "ttl_seconds": 3600},
+            )
+            return issued["token"]
+
+        return proxy_main(issue_token if args.issue_once else None)
     try:
         if args.command == "status":
             return command_status(settings)
