@@ -158,6 +158,7 @@ EOF
 pip_to_install_list=(
 	datetime argparse colorama cryptography getpass4 rich bs4 readchar mmh3 toml
 	ipython
+	ruff
 	ifaddr
 	ropgadget pwntools frida-tools
 	scapy shodan
@@ -166,6 +167,10 @@ pip_to_install_list=(
 	legacy-cgi
 	pyinstaller staticx
 	faker python-docx openpyxl
+	pillow markdown pygments
+	Faker mermaid-render
+	mcp anyio httpx
+	ffmpeg-python
 )
 
 for user in "${VALID_USER_LIST[@]}"; do

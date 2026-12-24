@@ -36,7 +36,7 @@ Usage: ./deploy.sh [command]
 No command starts (or reuses) the single neohive service.
 
   link                  create ~/.local/bin/neohive
-  doctor [--fix] [--browser]  check service and clients, optionally repair or test tabs
+  doctor [--fix] [--browser]  check service and reconnect failed OpenCode sessions
   install CLIENT        register MCP and skills for codex, opencode, claude or --all
   open [--code]         open dashboard, optionally issue a one-use code
   assist [--password]   open the current browser desktop for human assistance

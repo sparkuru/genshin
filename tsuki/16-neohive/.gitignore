@@ -23,3 +23,6 @@ __pycache__/
 
 # This distributed skill is part of the release.
 !/skills/neohive/SKILL.md
+
+# Local deployment inventory and runbook
+/REMOTE.md

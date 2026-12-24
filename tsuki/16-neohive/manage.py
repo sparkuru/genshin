@@ -6,6 +6,8 @@
 
 import argparse
 import asyncio
+import base64
+import http.client
 import json
 import os
 import re
@@ -14,6 +16,7 @@ import ssl
 import subprocess
 import tempfile
 import tomllib
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -234,7 +237,152 @@ def register(client: str, path: Path) -> None:
         run(client, "mcp", "add", *flags, "neohive", "--", DEPLOY, "mcp")
 
 
-def check_client(client: str, install: bool, fix: bool, replace: bool) -> bool:
+def opencode_request(
+    port: int, auth: str, path: str, directory: str = "", *, connect: bool = False
+) -> object:
+    """Call only the local service, without proxies, redirects or credential logging."""
+    headers = {"Authorization": auth}
+    if directory:
+        headers["x-opencode-directory"] = urllib.parse.quote(directory, safe="")
+    connection = http.client.HTTPConnection(
+        "127.0.0.1", port, timeout=15 if connect else 3
+    )
+    try:
+        if connect:
+            headers["Content-Type"] = "application/json"
+            connection.request("POST", path, body=b"{}", headers=headers)
+        else:
+            connection.request("GET", path, headers=headers)
+        response = connection.getresponse()
+        if not 200 <= response.status < 300:
+            raise ValueError(f"OpenCode API HTTP {response.status}")
+        return None if connect else json.load(response)
+    finally:
+        connection.close()
+
+
+def opencode_status(port: int, auth: str, directory: str) -> str:
+    """Read the named server only if the service selected the requested project."""
+    result = opencode_request(port, auth, "/api/mcp", directory)
+    if (
+        not isinstance(result, dict)
+        or result.get("location", {}).get("directory") != directory
+    ):
+        raise ValueError("OpenCode location mismatch")
+    for item in result["data"]:
+        if item.get("name") == "neohive":
+            return item["status"]["status"]
+    return "absent"
+
+
+def reconnect_project(port: int, auth: str, directory: str) -> bool:
+    """Only reconnect failed entries owned by this deployment."""
+    status = opencode_status(port, auth, directory)
+    if status != "failed":
+        if status not in {"connected", "absent", "disabled"}:
+            print(f"! OpenCode: {directory!r} status {status!r}, left unchanged")
+        return True
+    documents = opencode_request(port, auth, "/api/config", directory)
+    if not isinstance(documents, list):
+        raise ValueError("unexpected OpenCode configuration")
+    configured = []
+    for doc in documents:
+        servers = doc.get("info", {}).get("mcp", {}).get("servers", {})
+        if "neohive" in servers:
+            configured.append(servers["neohive"])
+    if not configured or not all(
+        isinstance(item, dict) and matches("opencode", item) for item in configured
+    ):
+        print(
+            "! OpenCode: skipped failed server with different or disabled configuration"
+        )
+        return False
+    opencode_request(
+        port, auth, "/api/experimental/mcp/neohive/connect", directory, connect=True
+    )
+    if opencode_status(port, auth, directory) != "connected":
+        print(
+            f"✗ OpenCode: reconnect failed for {directory!r}. Check opencode mcp list"
+        )
+        return False
+    print(f"✓ OpenCode: reconnected neohive for {directory!r}")
+    return True
+
+
+def recover_opencode() -> bool:
+    """Keep OpenCode errors private and continue checking the other clients."""
+    try:
+        return _recover_opencode()
+    except (
+        OSError,
+        http.client.HTTPException,
+        LookupError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ) as exc:
+        print(
+            f"✗ OpenCode: runtime check failed ({type(exc).__name__}). Check opencode mcp list"
+        )
+        return False
+
+
+def _recover_opencode() -> bool:
+    """Recover live OpenCode 2 projects without launching or restarting the client."""
+    root = Path(os.getenv("XDG_STATE_HOME", HOME / ".local/state"))
+    path = root / "opencode/service.json"
+    try:
+        with path.open() as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError("unsafe service file")
+            service_info = json.load(stream)
+    except FileNotFoundError:
+        print("- OpenCode: no local service file")
+        return True
+    endpoint = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/?", service_info["url"])
+    if (
+        not endpoint
+        or not service_info.get("password")
+        or not service_info.get("version", "").startswith("2.")
+    ):
+        raise ValueError("unsupported OpenCode service endpoint or missing credentials")
+    port = int(endpoint[1])
+    if not 1 <= port <= 65535:
+        raise ValueError("invalid OpenCode service port")
+    credentials = ("opencode:" + service_info["password"]).encode()
+    auth = "Basic " + base64.b64encode(credentials).decode()
+    try:
+        locations = opencode_request(port, auth, "/api/debug/location")
+    except ConnectionRefusedError:
+        print("- OpenCode: local service offline, no reconnect attempted")
+        return True
+    if not isinstance(locations, list):
+        raise ValueError("unexpected OpenCode location list")
+    ok = True
+    directories = {item["directory"] for item in locations if item.get("directory")}
+    for directory in sorted(directories):
+        try:
+            if not reconnect_project(port, auth, directory):
+                ok = False
+        except (
+            OSError,
+            http.client.HTTPException,
+            LookupError,
+            TypeError,
+            ValueError,
+            AttributeError,
+        ) as exc:
+            print(f"✗ OpenCode: cannot verify {directory!r} ({type(exc).__name__})")
+            ok = False
+    if ok:
+        print(f"✓ OpenCode: checked {len(directories)} active project(s)")
+    return ok
+
+
+def check_client(
+    client: str, install: bool, fix: bool, replace: bool, recover: bool = False
+) -> bool:
     path, keys = config(client)
     servers = entries(path, keys)
     for name, entry in servers.items():
@@ -250,7 +398,10 @@ def check_client(client: str, install: bool, fix: bool, replace: bool) -> bool:
         raise ValueError(f"invalid neohive entry in {path}")
     if matches(client, item):
         print(f"✓ {client} config")
-        return ensure_skill(client, repair=install or fix)
+        valid = ensure_skill(client, repair=install or fix)
+        if recover and client == "opencode" and keys == ("mcp", "servers"):
+            return recover_opencode() and valid
+        return valid
     if not install and "neohive" not in servers:
         print(f"- {client}: no neohive entry")
         return True
@@ -288,13 +439,16 @@ def check_client(client: str, install: bool, fix: bool, replace: bool) -> bool:
     if not matches(client, entries(path, keys).get("neohive", {})):
         raise ValueError(f"registration verification failed in {path}")
     print(f"✓ {client} registered")
-    return ensure_skill(client, repair=True)
+    valid = ensure_skill(client, repair=True)
+    if recover and client == "opencode" and keys == ("mcp", "servers"):
+        return recover_opencode() and valid
+    return valid
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="neohive")
     commands = parser.add_subparsers(dest="command", required=True)
-    doctor = commands.add_parser("doctor")
+    doctor = commands.add_parser("doctor", description="Check NeoHive and reconnect failed OpenCode sessions.")
     doctor.add_argument("--fix", action="store_true")
     doctor.add_argument(
         "--browser", action="store_true", help="open, inspect and close a blank tab"
@@ -325,12 +479,13 @@ def main() -> int:
             "No supported clients found on PATH. Run neohive install --all after installing a client."
         )
         return 0
+    recover = healthy and connected and not install
     repair = fix and healthy and connected
     for client in clients:
         try:
             if not shutil.which(client):
                 raise ValueError("client missing from PATH")
-            if not check_client(client, install, repair, replace):
+            if not check_client(client, install, repair, replace, recover):
                 healthy = False
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError) as exc:
             print(f"✗ {client}: {exc}")

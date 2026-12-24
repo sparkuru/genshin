@@ -177,6 +177,12 @@ noVNC 默认用户名 `neohive`, 密码只限本人在私人终端跑 `neohive a
 
 ### 自动修复
 
+普通 `neohive doctor` 在服务和新 MCP 连接检查通过后，会检查当前用户的 OpenCode 2 本地后台服务。
+从任意目录运行即可。它会逐个检查已加载的项目，仅对指向本部署且状态为 `failed` 的 `neohive` 重连一次，随后确认状态变为 `connected`。
+已连接、已禁用或另行配置的条目保持原样。重连失败会返回非零退出码，可在相应项目内运行 `opencode mcp list` 查看状态。
+
+该检查使用 OpenCode 2.6.3 的本机 API，不会启动 OpenCode、重启容器或重放浏览器操作。Codex 和 Claude Code 的现有会话仍需在客户端内重新连接。
+
 `neohive doctor --fix` 会启动本部署停掉的容器, 补齐受管理的技能
 
 只修名为 `neohive` 且还指向本机 HTTP 端口 `9010` 或失效的 `deploy.sh mcp` 路径的条目
