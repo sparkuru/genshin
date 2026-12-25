@@ -2,9 +2,30 @@
 
 Draw from the project changelog, the component's diff from its previous release to the confirmed commit, and verified pull requests. Replace placeholders and omit empty sections. Include compatibility claims, test results, or user impact only when verified. Keep maintainer checklists, internal logs, and TODOs out of the public notes.
 
+Build the FUNCTION tree from verified public interfaces, documentation, and package behavior at the confirmed commit. For the first release, inventory all available user-facing features. For later releases, compare with the selected previous release of the same component and include only newly available capabilities, including new modes of existing commands. Keep fixes, renames, and removals in the relevant change sections. If the comparison is unresolved, verify the baseline before claiming there are no additions.
+
+Use the project or component as the root. Group entries by user task or functional area. Give each operation its own leaf. Wrap the full command, UI path, or API signature in backticks, then add a semicolon, a space, and a concise result. Preserve meaningful flags and argument order. Use placeholders for user inputs and secrets. Adapt the branches to the product and use the language of the notes. For a release with no additions, keep the tree with a single leaf reading “No new features” in that language.
+
 ## <Component> <version>
 
-<Summarize the most important change in one or two sentences. Identify the channel for a prerelease.>
+<Introduce the project and its purpose on first release. Otherwise summarize the most important change. Identify the channel for a prerelease.>
+
+### Features
+
+<Summarize the main capabilities on first release or the benefits of new features since the previous release. Omit this paragraph if there are no additions.>
+
+#### FUNCTION tree
+
+```text
+<PROJECT-NAME>
+├── <TASK-GROUP>
+│   ├── `<DEFAULT-ACTION>`; <DEFAULT-BEHAVIOR>
+│   ├── `<ACTION> <OPTION>`; <MODE-SPECIFIC-BEHAVIOR>
+│   └── `<ACTION> <INPUT>`; <RESULT>
+└── <ANOTHER-TASK-GROUP>
+    ├── `<OPERATION>`; <RESULT>
+    └── `<RELATED-OPERATION>`; <RESULT>
+```
 
 ### Notable changes
 

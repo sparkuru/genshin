@@ -27,6 +27,20 @@ List all tags pointing at HEAD. Identify the previous version using the componen
 
 Check manifests, relevant lockfiles, or build-time version injection. If the version requires source changes, let the user make and commit them or obtain specific authorization, then confirm the final commit. Check the exact local and destination refs/tags/<tag>, peeling annotated tags to commits. For remote checks, git ls-remote --exit-code with the exact tag ref and its peeled form returns 2 for no match. Distinguish absent, unchecked, and failed checks. Reuse matching tags. Stop on a conflicting commit at either end and preserve the tag. A matching remote tag needs no push.
 
+## Default release naming
+
+Unless the user or applicable `.release` rules specify otherwise, use the project's established distribution name for `PROJECT` and the same version string throughout. For example, with `v1.0.0-1000`:
+
+| Output | Default pattern | Example |
+| --- | --- | --- |
+| Release title | `PROJECT vA.B[C].D-abcd` | `PROJECT v1.0.0-1000` |
+| Git tag | `vA.B[C].D-abcd` | `v1.0.0-1000` |
+| Asset | `PROJECT-vA.B[C].D-abcd.ext` | `PROJECT-v1.0.0-1000.tar.gz` |
+
+Use a single patch digit `D` from 0 through 9. Form `abcd` by concatenating the major digit, the minor version padded to two digits, and the patch digit. For a patch increment after `v1.2.9-1029`, propose `v1.3.0-1030` at version review.
+
+Preserve the complete file extension. Resolve naming conflicts with package requirements or duplicate asset names before staging. Use the final filenames in the manifest and notes. If the next version is ambiguous, confirm the proposed value with the user during version review.
+
 ## Choose a workspace and verify the packages
 
 Prefer verified artifacts from a successful official CI job for the confirmed SHA and target. For a local build, use a clean checkout at that SHA. If the user's checkout contains edits or stale inputs that could enter the package, build in a fresh temporary checkout. Preserve user files, configuration, and pre-existing outputs.
@@ -39,9 +53,13 @@ Compare the original checkout's final status and diff with the initial state. Pr
 
 ## Review the notes
 
-Write release-notes.md in the per-run directory using the applicable template or the [default release notes template](references/release-notes.md). Fill placeholders from verified facts and the final manifest.
+By default, create `notes.md` alongside the staged deliverables in the per-run distribution directory. Use the applicable template or the [default release notes template](references/release-notes.md). Fill placeholders from verified facts and the final manifest. Keep the notes out of the upload asset list.
 
-Show the entire proposed body and wait for the user's response. If the user requests edits, revise the file, show the full revised body, and wait again. Keep remote operations read-only through this review.
+By default, include a FUNCTION tree under Features in every release alongside the feature summary. Cover all shipped user-facing capabilities on the first release and only additions since the previous release thereafter. Follow the tree format and baseline rules in the default template.
+
+Show the full proposed release body from the file and record its SHA-256. Give the absolute path, tell the user they can edit the file directly, and ask them to confirm the displayed text or reply after saving edits.
+
+On each review reply, reread the file and compare its SHA-256 with the last version shown before applying edits or accepting approval. If the file changed, preserve the user's edits and summarize the differences. Apply any requested revisions to the current file. After any change, show the full updated body, record its new SHA-256, and ask for confirmation again. Proceed only when the user confirms the unchanged version last shown. Keep remote operations read-only through this review.
 
 ## Authorize the remote operations
 
