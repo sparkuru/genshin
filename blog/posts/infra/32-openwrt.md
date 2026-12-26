@@ -12,7 +12,6 @@ firefly:
 draft: false
 layout: post
 presentation: firefly
-contentTheme: default
 access:
   visibility: public
 ---

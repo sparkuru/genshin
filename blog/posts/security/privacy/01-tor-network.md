@@ -8,7 +8,6 @@ firefly:
 draft: true
 layout: post
 presentation: firefly
-contentTheme: default
 license: CC-BY-NC-4.0
 access:
   visibility: public
