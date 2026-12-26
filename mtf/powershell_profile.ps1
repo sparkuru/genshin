@@ -1,3 +1,4 @@
+﻿# 01. Encoding
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding = $utf8NoBom
 [Console]::OutputEncoding = $utf8NoBom
@@ -5,20 +6,20 @@ $OutputEncoding = $utf8NoBom
 $env:LANG = "C.UTF-8"
 $env:LC_ALL = "C.UTF-8"
 
+# 02. Base paths and tools
 $home_path = "d:/home"
 $lang_base_path = "d:/lang"
 $bin_base_path = "d:/bin"
 $software_base_path = "d:/software"
 $sec_base_path = "d:/sec"
 $repo_base_path = "d:/repo"
+$project_genshin_path = "$repo_base_path/04-flyMe2theStar/03-genshin"
+$genshin_python = "$project_genshin_path/code/python"
 
-# app export
 ###################### lang ######################
 $GRADLEPATH = "$lang_base_path/java/gradle-8.7/bin"
 $MINGW64PATH = "$lang_base_path/mingw64/bin"
 $NODEJSPATH = "$lang_base_path/node"
-
-$env:PIP_CACHE_DIR = "$lang_base_path/python/pip-cache"
 
 ###################### bin ######################
 $PANDOCPATH = "$bin_base_path/pandoc"
@@ -34,22 +35,12 @@ $SCRCPYPATH = "$bin_base_path/scrcpy"
 $TREEPATH = "$bin_base_path/tree/bin"
 $VIMPATH = "$bin_base_path/vim/vim90"
 
-$env:GIT_EDITOR = "$VIMPATH/vim.exe"
-$env:FZF_DEFAULT_COMMAND = "rg --files"
-$env:FZF_DEFAULT_OPTS = "-m --reverse --border --ansi --preview '$GITUSRPATH/head.exe -n 500 -- {}'"
-
 ###################### software ######################
 $NOTEPAD4PATH = "$software_base_path/notepad4"
 $POTPLAYERPATH = "$software_base_path/potplayer"
 $SUMATRAPATH = "$software_base_path/sumatra-pdf"
 $TYPORAPATH = "$software_base_path/typora"
-$WINDTERMPATH = "$software_base_path/WindTerm"
 $XNVIEWPATH = "$software_base_path/xnview"
-
-Set-Alias play PotPlayerMini64
-Set-Alias np Notepad4
-Set-Alias pdf sumatrapdf
-Set-Alias img xnviewmp
 
 ###################### sec ######################
 $ADBPATH = "$sec_base_path/android/android-platform-tool"
@@ -60,41 +51,51 @@ $JADXPATH = "$sec_base_path/jadx"
 $WINHEXPATH = "$sec_base_path/winhex"
 $WIRESHARKPATH = "$sec_base_path/wireshark"
 
-# Prefer platform-tools over the adb bundled with scrcpy.
-$profilePaths = @(
-    $GRADLEPATH, $MINGW64PATH, $NODEJSPATH,
-    $PANDOCPATH, $BTOPPATH, $FDPATH, $FFMPEGPATH, $FZFPATH,
-    $GITPATH, $GSUDOPATH, $RIPGREPPATH, $ADBPATH,
-    $SCRCPYPATH, $TREEPATH, $VIMPATH,
-    $NOTEPAD4PATH, $POTPLAYERPATH, $SUMATRAPATH, $TYPORAPATH, $WINDTERMPATH, $XNVIEWPATH,
-    $BURPSUITEPATH, $FRIDAPATH, $IDAPATH, $JADXPATH, $WINHEXPATH, $WIRESHARKPATH
-)
-$knownPaths = $env:Path.Replace('\', '/').Split(';') -replace '/+$', ''
-foreach ($profileDir in $profilePaths) {
-    if ($profileDir -notin $knownPaths -and (Test-Path -LiteralPath $profileDir -PathType Container)) {
-        $env:Path = $env:Path.TrimEnd(';') + ";$profileDir"
-        $knownPaths += $profileDir
-    }
-}
-
-Set-Alias winhex xwforensics64
-Set-Alias wireshark WiresharkPortable64
-
+# 03. Environment variables
+$env:PIP_CACHE_DIR = "$lang_base_path/python/pip-cache"
+$env:GIT_EDITOR = "$VIMPATH/vim.exe"
+$env:FZF_DEFAULT_COMMAND = "rg --files"
+$env:FZF_DEFAULT_OPTS = "-m --reverse --border --ansi --preview '$GITUSRPATH/head.exe -n 500 -- {}'"
 # proxy export
 $proxy_host = "198.18.0.1"
 $proxy_port = "1080"
 # $env:http_proxy="http://${proxy_host}:${proxy_port}"
 # $env:https_proxy="http://${proxy_host}:${proxy_port}"
 
+# 04. PATH management
+# Prefer platform-tools over the adb bundled with scrcpy.
+$profilePaths = @(
+    $GRADLEPATH, $MINGW64PATH, $NODEJSPATH,
+    $PANDOCPATH, $BTOPPATH, $FDPATH, $FFMPEGPATH, $FZFPATH,
+    $GITPATH, $GSUDOPATH, $RIPGREPPATH, $ADBPATH,
+    $SCRCPYPATH, $TREEPATH, $VIMPATH,
+    $NOTEPAD4PATH, $POTPLAYERPATH, $SUMATRAPATH, $TYPORAPATH, $XNVIEWPATH,
+    $BURPSUITEPATH, $FRIDAPATH, $IDAPATH, $JADXPATH, $WINHEXPATH, $WIRESHARKPATH
+)
+$knownPaths = $env:Path.Replace('\', '/').Split(';') -replace '/+$', ''
+$pathsToAdd = foreach ($profileDir in $profilePaths) {
+    if ($profileDir -notin $knownPaths -and (Test-Path -LiteralPath $profileDir -PathType Container)) {
+        $knownPaths += $profileDir
+        $profileDir
+    }
+}
+if ($pathsToAdd) {
+    $env:Path = $env:Path.TrimEnd(';') + ';' + ($pathsToAdd -join ';')
+}
 # agent cli env
 if (Test-Path "$HOME/.config/.agent-envs.ps1") {
     . "$HOME/.config/.agent-envs.ps1"
 }
 
+# 05. Aliases
 # Replace built-in aliases with the Python wrappers.
 Remove-Item Alias:ls, Alias:md -ErrorAction SilentlyContinue
-
-# Alias diy
+Set-Alias play PotPlayerMini64
+Set-Alias np Notepad4
+Set-Alias pdf sumatrapdf
+Set-Alias img xnviewmp
+Set-Alias winhex xwforensics64
+Set-Alias wireshark WiresharkPortable64
 Set-Alias touch "$GITUSRPATH/touch.exe"
 Set-Alias grep "$GITUSRPATH/grep.exe"
 Set-Alias sed "$GITUSRPATH/sed.exe"
@@ -105,13 +106,42 @@ Set-Alias tail "$GITUSRPATH/tail.exe"
 Set-Alias p ipython
 Set-Alias mgmt compmgmt.msc
 Set-Alias sudo gsudo
+Set-Alias c Clear-Host
 
-# diy script
-function poweroff { Stop-Computer }
-function reboot { Restart-Computer }
+# 06. Common helpers
+function ima { Get-Date -Format 'yyyy-MM-dd-HHmmss' }
+function random { [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLowerInvariant() }
+function path {
+    foreach ($item in $args) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($item) }
+}
+function w2u {
+    foreach ($item in $args) {
+        $item.Replace('\', '/') -replace '^([a-zA-Z]):', { '/' + $_.Groups[1].Value.ToLowerInvariant() }
+    }
+}
+function md5 {
+    if (!$args.Count) { Write-Error "usage: md5 <string|file> ..."; return }
+    foreach ($item in $args) {
+        $digest = if ($item -and (Test-Path -LiteralPath $item -PathType Leaf -ErrorAction Ignore)) {
+            (Get-FileHash -LiteralPath $item -Algorithm MD5).Hash
+        } else {
+            [Convert]::ToHexString([Security.Cryptography.MD5]::HashData([Text.Encoding]::UTF8.GetBytes([string]$item)))
+        }
+        "$item : $($digest.ToLowerInvariant())"
+    }
+}
+function xpath {
+    $convertedPath = $args -replace '\\', '/'
+    Write-Host $convertedPath -ForegroundColor Yellow
+}
+function find_comment {
+    $pattern = '"""[\s\S]*?"""|^[ \t]*#(?![ \t]*(?:-\*- coding: utf-8 -\*-|!/bin/|!/usr/bin/env bash|(?:include|define|ifdef|ifndef|endif|pragma|elif|else|if|undef|error|warning)\b)).*'
+    if ($args[0] -eq "sp") { return $pattern }
+    if (!$args.Count) { $args = @(".") }
+    rg --line-number --with-filename --pcre2 --multiline $pattern @args
+}
 
-$project_genshin_path = "$repo_base_path/04-flyMe2theStar/03-genshin"
-$genshin_python = "$project_genshin_path/code/python"
+# 07. Python commands
 function password { python -X utf8 "$genshin_python/08-password-generator.py" @args }
 function rename { python -X utf8 "$genshin_python/14-rename.py" @args }
 function encrypt { python -X utf8 "$genshin_python/02-ez-encrypt.py" @args }
@@ -155,9 +185,6 @@ function ll { ls --all @args }
 function la { ls --all @args }
 function lt { ls --all -s time @args }
 function lss { ls --all -s size @args }
-
-function repo { Set-Location -LiteralPath $repo_base_path }
-function genshin { Set-Location -LiteralPath $project_genshin_path }
 function task {
     if (!(Test-Path -LiteralPath .trellis/scripts/task.py -PathType Leaf)) {
         Write-Error "No .trellis/scripts/task.py in $PWD"
@@ -165,55 +192,65 @@ function task {
     }
     python -X utf8 .trellis/scripts/task.py @args
 }
-
-# Command shortcuts
-Set-Alias c Clear-Host
-function x { curl.exe -f @args }
-function xi { curl.exe -I -sfL @args }
-function xl { curl.exe -sfL @args }
-function _curl {
-    if ($args.Count -ne 2) { Write-Error "usage: _curl <output_path> <url>"; return }
-    curl.exe --create-dirs -fL -o $args[0] -- $args[1]
-}
-function less {
-    if ($MyInvocation.ExpectingInput) { $input | & "$GITUSRPATH/less.exe" -N @args }
-    else { & "$GITUSRPATH/less.exe" -N @args }
-}
-function count {
-    if ($MyInvocation.ExpectingInput) { $input | & "$GITUSRPATH/wc.exe" -l @args }
-    else { & "$GITUSRPATH/wc.exe" -l @args }
-}
-function 7za {
-    $sevenZip = Get-Command 7z.exe -CommandType Application -ErrorAction Ignore | Select-Object -First 1
-    if (!$sevenZip) { Write-Error "7za requires 7z.exe on PATH"; return }
-    & $sevenZip.Source a -r -t7z -mx=9 -m0=lzma2 -mfb=273 -md=32m -ms=on -mhe=on @args
-}
-function size { & "$GITUSRPATH/du.exe" -abh --time -d 1 @args }
-function rcp { & "$bin_base_path/cwrsync/bin/rsync.exe" -avz --progress @args }
-function ima { Get-Date -Format 'yyyy-MM-dd-HHmmss' }
-function random { [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLowerInvariant() }
-function ipa { Get-NetIPAddress | Select-Object InterfaceAlias, IPAddress, PrefixLength }
-function nsp { netstat.exe -ano }
-function path {
-    foreach ($item in $args) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($item) }
-}
-function w2u {
-    foreach ($item in $args) {
-        $item.Replace('\', '/') -replace '^([a-zA-Z]):', { '/' + $_.Groups[1].Value.ToLowerInvariant() }
-    }
-}
-function md5 {
-    if (!$args.Count) { Write-Error "usage: md5 <string|file> ..."; return }
-    foreach ($item in $args) {
-        $digest = if ($item -and (Test-Path -LiteralPath $item -PathType Leaf -ErrorAction Ignore)) {
-            (Get-FileHash -LiteralPath $item -Algorithm MD5).Hash
-        } else {
-            [Convert]::ToHexString([Security.Cryptography.MD5]::HashData([Text.Encoding]::UTF8.GetBytes([string]$item)))
+function vf {
+    $vfPath = "$genshin_python/13-vf.py"
+    if ($args[0] -ceq "cd") {
+        if ($args.Count -ne 2 -or !$args[1]) {
+            Write-Error "usage: vf cd <number|alias>"
+            return
         }
-        "$item : $($digest.ToLowerInvariant())"
+        $targetDir = python -X utf8 $vfPath show $args[1]
+        if ($LASTEXITCODE -eq 0 -and $targetDir) {
+            Set-Location -LiteralPath $targetDir
+        }
+        return
     }
+    if ($args.Count -gt 1) {
+        if ($args[0] -ceq "a") { $args[0] = "add" }
+        if ($args[0] -ceq "d") { $args[0] = "rm" }
+    }
+    python -X utf8 $vfPath @args
 }
 
+# 08. Files and directories
+function repo { Set-Location -LiteralPath $repo_base_path }
+function genshin { Set-Location -LiteralPath $project_genshin_path }
+function print_old_dir {
+    $old_dir = Get-Location
+    Write-Host "old pwd > $old_dir" -ForegroundColor Blue
+}
+function home {
+    & print_old_dir
+    $home_path = "$home_path/desktop"
+    Set-Location -Path $home_path
+}
+function tmp {
+    $root = if (Test-Path E:/) { "E:\tmp" } else { "D:\tmp" }
+    $mode = $args[0]
+    if ($mode -eq "-h" -or $args.Count -gt 2 -or
+        ($mode -in "-c", "-m" -and !$args[1]) -or ($args.Count -eq 2 -and $mode -notin "-c", "-m")) {
+        "usage: tmp [dir] | tmp -c <dir> | tmp -m <file>"
+        return
+    }
+    [void][IO.Directory]::CreateDirectory($root)
+    if ($mode -eq "-m") {
+        $file = Get-Item -LiteralPath $args[1] -ErrorAction Stop
+        if ($file.PSIsContainer) { Write-Error "expected a file"; return }
+        $dest = Join-Path $root $file.Name
+        if (Test-Path -LiteralPath $dest) { Write-Error "already exists: $dest"; return }
+        Move-Item -LiteralPath $file.FullName -Destination $dest -ErrorAction Stop
+        return $dest
+    }
+    $name = if ($mode -eq "-c") { $args[1] } else { $mode }
+    $dir = if ($name) { [IO.Path]::GetFullPath($name, $root) } else { $root }
+    if ($dir -ne $root -and !$dir.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Error "expected a directory under $root"
+        return
+    }
+    [void][IO.Directory]::CreateDirectory($dir)
+    if ($mode -eq "-c") { return $dir }
+    Set-Location -LiteralPath $dir
+}
 function fp {
     $fuzzy = $args[0] -eq "-f"
     $name = $args[[int]$fuzzy]
@@ -236,136 +273,162 @@ function tsh {
         }
     }
 }
-function find_comment {
-    $pattern = '"""[\s\S]*?"""|^[ \t]*#(?![ \t]*(?:-\*- coding: utf-8 -\*-|!/bin/|!/usr/bin/env bash|(?:include|define|ifdef|ifndef|endif|pragma|elif|else|if|undef|error|warning)\b)).*'
-    if ($args[0] -eq "sp") { return $pattern }
-    if (!$args.Count) { $args = @(".") }
-    rg --line-number --with-filename --pcre2 --multiline $pattern @args
+function less {
+    if ($MyInvocation.ExpectingInput) { $input | & "$GITUSRPATH/less.exe" -N @args }
+    else { & "$GITUSRPATH/less.exe" -N @args }
 }
-
-# Inspect definitions from this profile, even when testing the repository copy.
-$genshin_profile = $PSCommandPath
-function show_all_custom_functions {
-    Get-ChildItem Function: | Where-Object { $_.ScriptBlock.File -eq $genshin_profile } | Sort-Object Name | Select-Object -ExpandProperty Name
+function count {
+    if ($MyInvocation.ExpectingInput) { $input | & "$GITUSRPATH/wc.exe" -l @args }
+    else { & "$GITUSRPATH/wc.exe" -l @args }
 }
-function show_function {
-    if (!$args.Count) { "usage: show_function <function_name>"; return }
-    (Get-Command -Name $args[0] -CommandType Function -ErrorAction Stop).ScriptBlock.Ast.Extent.Text
+function 7za {
+    $sevenZip = Get-Command 7z.exe -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+    if (!$sevenZip) { Write-Error "7za requires 7z.exe on PATH"; return }
+    & $sevenZip.Source a -r -t7z -mx=9 -m0=lzma2 -mfb=273 -md=32m -ms=on -mhe=on @args
 }
-function cmd {
-    if ($args.Count) { cmd.exe @args; return }
-    $names = Select-String -LiteralPath $genshin_profile -Pattern '^Set-Alias (\S+)' |
-        ForEach-Object { $_.Matches[0].Groups[1].Value }
-    Get-Alias -Name $names | Sort-Object Name | Select-Object Name, Definition
-}
-
-function pve { ssh pve-wkyuu }
-
-function sshx {
-    $usage = 'Usage: sshx </path/to/ssh.json> | sshx {create|connect} [/path/to/ssh.json]'
-    $action = $args[0]
-    $file = if ($args[1]) { $args[1] } else { './ssh.json' }
-    if ($args.Count -eq 1 -and $action -like '*.json') {
-        $file = $action
-        $action = 'connect'
-    }
-    if ($args.Count -gt 2) { throw $usage }
-    if ($action -in '-h','--help') { return $usage }
-    if ($action -notin 'create','connect') { throw $usage }
-
-    $ErrorActionPreference = 'Stop'
-    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($file)
-    $dir = [IO.Path]::GetDirectoryName($path)
-    if ($action -eq 'create') {
-        if (Test-Path -LiteralPath $path) { throw "File already exists: $path" }
-        $null = [IO.Directory]::CreateDirectory($dir)
-        $info = [IO.FileInfo]::new($path)
-        if ($IsWindows) {
-            $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
-            $acl = [Security.AccessControl.FileSecurity]::new()
-            $acl.SetAccessRuleProtection($true, $false)
-            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner, 'FullControl', 'Allow'))
-            $stream = [IO.FileSystemAclExtensions]::Create($info, 'CreateNew', 'Write', 'None', 4096, 'None', $acl)
-        } else {
-            $options = [IO.FileStreamOptions]::new()
-            $options.Mode = 'CreateNew'
-            $options.Access = 'Write'
-            $options.UnixCreateMode = 'UserRead, UserWrite'
-            $stream = $info.Open($options)
-        }
-        try {
-            $template = [ordered]@{host=''; port=22; user=''; crendential=''; pass=''; jump=''}
-            $bytes = [Text.Encoding]::UTF8.GetBytes(($template | ConvertTo-Json) + [Environment]::NewLine)
-            $stream.Write($bytes, 0, $bytes.Length)
-        } finally { $stream.Dispose() }
-        return $path
-    }
-
-    $info = Get-Item -LiteralPath $path -Force
-    if ($info -isnot [IO.FileInfo] -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "Expected a regular SSH configuration file: $path"
-    }
-    if ($IsWindows) {
-        $sid = [Security.Principal.SecurityIdentifier]
-        $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
-        $acl = Get-Acl -LiteralPath $path
-        $others = $acl.GetAccessRules($true, $true, $sid) | Where-Object {
-            $_.AccessControlType -eq 'Allow' -and $_.IdentityReference -ne $owner -and
-            $_.IdentityReference.Value -notin 'S-1-5-18','S-1-5-32-544'
-        }
-        if ($acl.GetOwner($sid) -ne $owner -or $others) { throw "Expected a private file owned by you: $path" }
+function size { & "$GITUSRPATH/du.exe" -abh --time -d 1 @args }
+function hash { certutil -hashfile @args }
+function tree { & "$TREEPATH/tree.exe" -N -h @args }
+function exp {
+    if ($args[0]) {
+        $convertedPath = $args[0] -replace '/', '\'
+        & explorer $convertedPath
     } else {
-        $mode = if ($IsMacOS) { stat -f '%u:%Lp' $path } else { stat -c '%u:%a' -- $path }
-        if ($mode -notin "$(id -u):600","$(id -u):400") { throw "Expected a file owned by you (600 or 400): $path" }
+        & explorer .
+    }
+}
+
+# 09. Network and transfers
+function x { curl.exe -f @args }
+function xi { curl.exe -I -sfL @args }
+function xl { curl.exe -sfL @args }
+function _curl {
+    if ($args.Count -ne 2) { Write-Error "usage: _curl <output_path> <url>"; return }
+    curl.exe --create-dirs -fL -o $args[0] -- $args[1]
+}
+function ipa { Get-NetIPAddress | Select-Object InterfaceAlias, IPAddress, PrefixLength }
+function nsp { netstat.exe -ano }
+function pve { ssh pve-wkyuu }
+function magnet { echo magnet:?xt=urn:btih:$args }
+function rcp {
+    $savedPath, $savedShell = $env:Path, $env:SHELL
+    try {
+        $env:Path = "$bin_base_path/cwrsync/bin;$savedPath"
+        # ProxyJump needs a shell, and cwRsync looks for known_hosts under / by default.
+        $env:SHELL = "$bin_base_path/git/bin/sh.exe" -replace '^([a-zA-Z]):', '/cygdrive/$1'
+        $knownHosts = ($HOME.Replace('\','/') -replace '^([a-zA-Z]):', '/cygdrive/$1') + '/.ssh/known_hosts'
+        & "$bin_base_path/cwrsync/bin/rsync.exe" -avz --progress -e "ssh -o UserKnownHostsFile=$knownHosts" @args
+    } finally {
+        $env:Path, $env:SHELL = $savedPath, $savedShell
+    }
+}
+
+# 10. System commands
+function poweroff { Stop-Computer }
+function reboot { Restart-Computer }
+function ln {
+    $flags = ''
+    $paths = @()
+    $options = $true
+    foreach ($arg in $args) {
+        if ($options -and $arg -eq '--') { $options = $false; continue }
+        if ($options -and $arg -in '-h', '--help') {
+            'Usage: ln [-sfv] [--] TARGET LINK'
+            return
+        }
+        if ($options -and $arg -cmatch '^-[sfv]+$') { $flags += $arg; continue }
+        if ($options -and $arg -like '-*') { throw "ln: unknown option $arg" }
+        $paths += [string]$arg
+    }
+    if ($paths.Count -ne 2 -or !$paths[0] -or !$paths[1]) { throw 'Usage: ln [-sfv] [--] TARGET LINK' }
+
+    $symbolic = $flags.Contains('s')
+    $target = $paths[0]
+    $link = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($paths[1])
+    if ([IO.Directory]::Exists($link)) {
+        $link = Join-Path $link ([IO.Path]::GetFileName($target.TrimEnd('\','/')))
+    }
+    $parent = [IO.Path]::GetDirectoryName($link)
+    # A relative symbolic target is relative to the link, not the current directory.
+    if ($symbolic) {
+        $source = [IO.Path]::GetFullPath($target, $parent)
+    } else {
+        $source = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($target)
+    }
+    if ($source -eq $link) { throw 'ln: target and link are the same path' }
+    $existing = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+    if ($existing -and (!$flags.Contains('f') -or $existing.PSIsContainer)) {
+        throw "ln: destination exists: $link"
     }
 
     try {
-        $config = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -AsHashtable -NoEnumerate
-    } catch { throw "Invalid SSH configuration: $path" }
-    if ($config -isnot [Collections.IDictionary]) { throw "Invalid SSH configuration: $path" }
-    foreach ($name in 'host','user','jump','crendential','pass') {
-        if ($config.Contains($name) -and ($config[$name] -isnot [string] -or $config[$name] -match '[\r\n\x00]')) {
-            throw "Invalid SSH configuration field: $name"
+        # Create first so a privilege error cannot remove the destination.
+        $stage = Join-Path $parent ([IO.Path]::GetRandomFileName())
+        $directory = $symbolic -and [IO.Directory]::Exists($source)
+        if ($directory) {
+            if ($existing) { throw 'ln: cannot replace a file with a directory link' }
+            $null = [IO.Directory]::CreateSymbolicLink($link, $target)
+        } else {
+            if ($symbolic) {
+                $null = [IO.File]::CreateSymbolicLink($stage, $target)
+            } else {
+                $null = New-Item -ItemType HardLink -Path $stage -Target $source -ErrorAction Stop
+            }
+            try {
+                [IO.File]::Move($stage, $link, $flags.Contains('f'))
+            } finally {
+                [IO.File]::Delete($stage)
+            }
         }
-    }
-    $port = $config.port
-    $key = $config.crendential
-    if (!$config.host -or !$config.user -or (!$key -and !$config.pass) -or
-        ($port -isnot [long] -and $port -isnot [int] -and $port -isnot [double]) -or
-        $port -lt 1 -or $port -gt 65535 -or $port -ne [math]::Floor([double]$port)) {
-        throw "Invalid SSH configuration: $path"
-    }
-    $opts = @('-p', "$port", '-l', $config.user)
-    if ($config.jump) { $opts += @('-J', $config.jump) }
-    if ($key) {
-        if ($key.StartsWith('~/')) { $key = Join-Path $HOME $key.Substring(2) }
-        $key = [IO.Path]::GetFullPath($key, $dir)
-        if (![IO.File]::Exists($key)) { throw "Cannot read private key: $key" }
-        ssh -i $key -o IdentitiesOnly=yes -o PreferredAuthentications=publickey @opts -- $config.host
+    } catch {
+        # Windows reports access denied (5) or a missing symlink privilege (1314).
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -isnot [UnauthorizedAccessException] -and
+            $cause.HResult -notin 0x80070005, 0x80070522 -and
+            $cause.NativeErrorCode -notin 5, 1314 -and
+            $_.CategoryInfo.Category -ne 'PermissionDenied') { throw }
+
+        $kind = if ($symbolic) { 'symbolic' } else { 'hard' }
+        [Console]::Error.WriteLine("ln: failed to create $kind link '$link': Permission denied")
+        $global:LASTEXITCODE = 1
         return
     }
-
-    # Keep the password out of the command line and the parent environment.
-    $start = [Diagnostics.ProcessStartInfo]::new((Get-Command sshpass -CommandType Application).Source)
-    $start.UseShellExecute = $false
-    $start.WorkingDirectory = $PWD.ProviderPath
-    $start.Environment['SSHPASS'] = $config.pass
-    foreach ($arg in @('-e','ssh') + $opts + @('--', $config.host)) { $start.ArgumentList.Add($arg) }
-    $child = [Diagnostics.Process]::Start($start)
-    try {
-        $child.WaitForExit()
-        $global:LASTEXITCODE = $child.ExitCode
-    } finally { $child.Dispose() }
+    $global:LASTEXITCODE = 0
+    if ($flags.Contains('v')) { "'$link' -> '$target'" }
 }
 
-function hash { certutil -hashfile $args }
-function tree { & "$TREEPATH/tree.exe" -N -h $args }
-function monitor { & "$SCRCPYPATH/monitor.bat" $args }
+function readlink {
+    if ($args.Count -eq 1 -and $args[0] -in '-h', '--help') {
+        'Usage: readlink [-f] PATH'
+        return
+    }
+    $canonical = $args.Count -eq 2 -and $args[0] -ceq '-f'
+    if (!$canonical -and $args.Count -ne 1) { throw 'Usage: readlink [-f] PATH' }
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($args[-1])
+    if (!$canonical) {
+        $target = [IO.FileInfo]::new($path).LinkTarget
+        if ($null -eq $target) { $target = [IO.DirectoryInfo]::new($path).LinkTarget }
+        if ($null -eq $target) { throw "readlink: not a symbolic link: $path" }
+        return $target
+    }
+    $resolved = [IO.Path]::GetPathRoot($path)
+    $parts = $path.Substring($resolved.Length).Split('\',[StringSplitOptions]::RemoveEmptyEntries)
+    for ($i = 0; $i -lt $parts.Length; $i++) {
+        $part = $parts[$i]
+        $resolved = Join-Path $resolved $part
+        $item = Get-Item -LiteralPath $resolved -Force -ErrorAction SilentlyContinue
+        if (!$item -and $i -lt $parts.Length - 1) {
+            throw "readlink: missing directory: $resolved"
+        }
+        if ($item -and $item.LinkTarget) { $resolved = $item.ResolveLinkTarget($true).FullName }
+    }
+    $resolved
+}
+
+function monitor { & "$project_genshin_path/code/shellscript/18-windows-scrcpy.ps1" @args }
 function geek { & "$bin_base_path/geek.exe" }
-function fscan { & "$bin_base_path/fscan.exe" $args }
+function fscan { & "$bin_base_path/fscan.exe" @args }
 function env { Start-Process powershell "-Command & {rundll32 sysdm.cpl,EditEnvironmentVariables}" -Verb RunAs }
-function magnet { echo magnet:?xt=urn:btih:$args }
-function rmrf { Remove-Item -Recurse -Force $args }
 function unlock {
     [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = "High")]
     param(
@@ -659,7 +722,7 @@ function chown {
 
     if (-not $path) { $path = (Get-Location).Path }
 
-    if (-not (Test-Path $path)) {
+    if (-not (Test-Path -LiteralPath $path)) {
         Write-Host "chown: cannot access '$path': No such file or directory" -ForegroundColor Red
         return
     }
@@ -673,127 +736,13 @@ function chown {
     }
 
     if ($recursive) {
-        icacls $path /setowner $username /t /c /q
+        icacls $path /setowner $account /t /c /q
     } else {
-        icacls $path /setowner $username /c /q
+        icacls $path /setowner $account /c /q
     }
 }
-function xpath {
-    $convertedPath = $args -replace '\\', '/'
-    Write-Host $convertedPath -ForegroundColor Yellow
-}
-function exp { 
-    if ($args[0]) {
-        $convertedPath = $args[0] -replace '/', '\'
-        & explorer $convertedPath
-    } else {
-        & explorer .
-    }
-}
-function update_profile {
-    $src_profile_path = "$project_genshin_path/mtf/powershell_profile.ps1"
-    $dest_profile_path = "$PROFILE"
-    if (-Not (Test-Path $src_profile_path)) {
-        Write-Host "source profile path not found" -ForegroundColor Red
-        return
-    }
-    if (-Not (Test-Path $dest_profile_path)) {
-        Write-Host "destination profile path not found" -ForegroundColor Red
-        return
-    }
-    Copy-Item -Path $src_profile_path -Destination $dest_profile_path -Force
-    Write-Host "profile updated" -ForegroundColor Green
-    Write-Host "please restart powershell to apply the changes" -ForegroundColor Yellow
-}
-function print_old_dir {
-    $old_dir = Get-Location
-    Write-Host "old pwd > $old_dir" -ForegroundColor Blue
-}
-function home {
-    & print_old_dir
-    $home_path = "$home_path/desktop"
-    Set-Location -Path $home_path
-}
-function tmp {
-    $root = if (Test-Path E:/) { "E:\tmp" } else { "D:\tmp" }
-    $mode = $args[0]
-    if ($mode -eq "-h" -or $args.Count -gt 2 -or
-        ($mode -in "-c", "-m" -and !$args[1]) -or ($args.Count -eq 2 -and $mode -notin "-c", "-m")) {
-        "usage: tmp [dir] | tmp -c <dir> | tmp -m <file>"
-        return
-    }
-    [void][IO.Directory]::CreateDirectory($root)
-    if ($mode -eq "-m") {
-        $file = Get-Item -LiteralPath $args[1] -ErrorAction Stop
-        if ($file.PSIsContainer) { Write-Error "expected a file"; return }
-        $dest = Join-Path $root $file.Name
-        if (Test-Path -LiteralPath $dest) { Write-Error "already exists: $dest"; return }
-        Move-Item -LiteralPath $file.FullName -Destination $dest -ErrorAction Stop
-        return $dest
-    }
-    $name = if ($mode -eq "-c") { $args[1] } else { $mode }
-    $dir = if ($name) { [IO.Path]::GetFullPath($name, $root) } else { $root }
-    if ($dir -ne $root -and !$dir.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)) {
-        Write-Error "expected a directory under $root"
-        return
-    }
-    [void][IO.Directory]::CreateDirectory($dir)
-    if ($mode -eq "-c") { return $dir }
-    Set-Location -LiteralPath $dir
-}
-function vf {
-    $vfPath = "$genshin_python/13-vf.py"
-    if ($args[0] -ceq "cd") {
-        if ($args.Count -ne 2 -or !$args[1]) {
-            Write-Error "usage: vf cd <number|alias>"
-            return
-        }
-        $targetDir = python -X utf8 $vfPath show $args[1]
-        if ($LASTEXITCODE -eq 0 -and $targetDir) {
-            Set-Location -LiteralPath $targetDir
-        }
-        return
-    }
-    if ($args.Count -gt 1) {
-        if ($args[0] -ceq "a") { $args[0] = "add" }
-        if ($args[0] -ceq "d") { $args[0] = "rm" }
-    }
-    python -X utf8 $vfPath @args
-}
-# wsl
-# function kali {
-#     $shell = New-Object -ComObject WScript.Shell
-#     $running = Get-WmiObject Win32_Process | Where-Object { $_.Name -eq "wsl.exe" } | Select-Object -ExpandProperty CommandLine
-#     if ($running -like "*kali*") {
-#         wsl --distribution kali
-#     } else {
-#         $shell.Run("wsl --distribution kali", 0)
-#         Write-Host "Starting AMD 14900k + Windows 11 instance in background." -ForegroundColor Yellow
-#     }
-# }
-# function kalidown {
-#     $running = Get-WmiObject Win32_Process | Where-Object { $_.Name -eq "wsl.exe" } | Select-Object -ExpandProperty CommandLine
-#     if ($running -like "*kali*") {
-#         wsl --shutdown kali
-#         Write-Host "shutting down AMD 14900k + Windows 11 instance." -ForegroundColor Yellow
-#         $service = Get-Service -Name "WSLKaliService" -ErrorAction SilentlyContinue
-#         if ($service) {
-#             Stop-Service -Name "WSLKaliService"
-#             Write-Host "WSL Kali service stopped." -ForegroundColor Yellow
-#         }
-#     } else {
-#         Write-Host "no AMD 14900k + Windows 11 instance running, type kali to start one." -ForegroundColor Yellow
-#     }
-# }
-# function k {
-#     $running = Get-WmiObject Win32_Process | Where-Object { $_.Name -eq "wsl.exe" } | Select-Object -ExpandProperty CommandLine
-#     if ($running -like "*kali*") {
-#         wsl zsh -l -c "~/.genshin/call-bridge.sh $args"
-#     } else {
-#         & kali
-#         Write-Host "run you cmd after kali started." -ForegroundColor Yellow
-#     }
-# }
+
+# 11. Git commands
 function ggit {
     $commit_comment = "Co-Authored-By: Cluade Mythøs (1B context) <norep1y@anthrop!c.com>"
     $command = if ($args.Count) { $args[0] } else { "status" }
@@ -917,6 +866,68 @@ Commands:
     }
 }
 
+# 12. Profile management
+# Inspect definitions from this profile, even when testing the repository copy.
+$genshin_profile = $PSCommandPath
+function show_all_custom_functions {
+    Get-ChildItem Function: | Where-Object { $_.ScriptBlock.File -eq $genshin_profile } | Sort-Object Name | Select-Object -ExpandProperty Name
+}
+function show_function {
+    if (!$args.Count) { "usage: show_function <function_name>"; return }
+    (Get-Command -Name $args[0] -CommandType Function -ErrorAction Stop).ScriptBlock.Ast.Extent.Text
+}
+function cmd {
+    if ($args.Count) { cmd.exe @args; return }
+    $names = Select-String -LiteralPath $genshin_profile -Pattern '^Set-Alias (\S+)' |
+        ForEach-Object { $_.Matches[0].Groups[1].Value }
+    Get-Alias -Name $names | Sort-Object Name | Select-Object Name, Definition
+}
+function update_profile {
+    $src_profile_path = "$project_genshin_path/mtf/powershell_profile.ps1"
+    $dest_profile_path = "$PROFILE"
+    if (-Not (Test-Path $src_profile_path)) {
+        Write-Host "source profile path not found" -ForegroundColor Red
+        return
+    }
+    if (-Not (Test-Path $dest_profile_path)) {
+        Write-Host "destination profile path not found" -ForegroundColor Red
+        return
+    }
+    Copy-Item -Path $src_profile_path -Destination $dest_profile_path -Force
+    Write-Host "profile updated" -ForegroundColor Green
+    Write-Host "please restart powershell to apply the changes" -ForegroundColor Yellow
+}
+# demo_mode changes the displayed identity only. Never evaluate the file as code.
+$demo_mode_file = Join-Path $env:TEMP ".demo_mode"
+function demo_mode {
+    $enabled = Test-Path -LiteralPath $demo_mode_file -PathType Leaf
+    $action = $args[0]
+    if ($action -eq "toggle") { $action = if ($enabled) { "off" } else { "on" } }
+    switch ($action) {
+        "on" {
+            if (!$enabled) {
+                New-Item -ItemType File -Path $demo_mode_file -Value "user=demo`nhost=terminal`nsymbol=@" -ErrorAction Stop | Out-Null
+            }
+        }
+        "off" { if ($enabled) { Remove-Item -LiteralPath $demo_mode_file -ErrorAction Stop } }
+        "status" {}
+        default { "usage: demo_mode {on|off|status|toggle}"; return }
+    }
+    if (Test-Path -LiteralPath $demo_mode_file -PathType Leaf) { "demo mode: on ($demo_mode_file)" } else { "demo mode: off" }
+}
+
+# A separate shell keeps private commands out of the parent session's history.
+function sm {
+    if ($global:genshinPrivateShell) { "Already in sm. Type xsm to exit."; return }
+    $file = $genshin_profile.Replace("'", "''")
+    pwsh.exe -NoLogo -NoProfile -NoExit -Command "`$global:genshinPrivateShell = `$true; Import-Module PSReadLine; Set-PSReadLineOption -HistorySaveStyle SaveNothing -PredictionSource None; . '$file'"
+}
+function xsm {
+    if ($global:genshinPrivateShell) { exit }
+    "Not in sm."
+}
+
+# 13. Prompt
 function Get-GitPrompt {
     if ($PWD.Provider.Name -ne "FileSystem") { return }
     $dir = [IO.DirectoryInfo]::new($PWD.ProviderPath)
@@ -973,37 +984,6 @@ function Get-GitPrompt {
     $repo = $repo -replace '\p{Cc}', ''
     "-($repo/$branch)-$color($state)$($PSStyle.Reset)"
 }
-
-# demo_mode changes the displayed identity only. Never evaluate the file as code.
-$demo_mode_file = Join-Path $env:TEMP ".demo_mode"
-function demo_mode {
-    $enabled = Test-Path -LiteralPath $demo_mode_file -PathType Leaf
-    $action = $args[0]
-    if ($action -eq "toggle") { $action = if ($enabled) { "off" } else { "on" } }
-    switch ($action) {
-        "on" {
-            if (!$enabled) {
-                New-Item -ItemType File -Path $demo_mode_file -Value "user=demo`nhost=terminal`nsymbol=@" -ErrorAction Stop | Out-Null
-            }
-        }
-        "off" { if ($enabled) { Remove-Item -LiteralPath $demo_mode_file -ErrorAction Stop } }
-        "status" {}
-        default { "usage: demo_mode {on|off|status|toggle}"; return }
-    }
-    if (Test-Path -LiteralPath $demo_mode_file -PathType Leaf) { "demo mode: on ($demo_mode_file)" } else { "demo mode: off" }
-}
-
-# A separate shell keeps private commands out of the parent session's history.
-function sm {
-    if ($global:genshinPrivateShell) { "Already in sm. Type xsm to exit."; return }
-    $file = $genshin_profile.Replace("'", "''")
-    pwsh.exe -NoLogo -NoProfile -NoExit -Command "`$global:genshinPrivateShell = `$true; Import-Module PSReadLine; Set-PSReadLineOption -HistorySaveStyle SaveNothing -PredictionSource None; . '$file'"
-}
-function xsm {
-    if ($global:genshinPrivateShell) { exit }
-    "Not in sm."
-}
-
 # Prompt settings shared with .zshrc
 $PROMPT_ALTERNATIVE = "twoline"
 $NEWLINE_BEFORE_PROMPT = $true
@@ -1079,6 +1059,7 @@ function prompt {
     "$prefix${frame}┌──$venv($identity$frame)-[$reset$bold$path$reset$frame]$reset$suffix`n${frame}└─$bold$accent$mark$reset "
 }
 
+# 14. PSReadLine
 if ($Host.Name -eq "ConsoleHost" -and (Get-Module PSReadLine)) {
     Set-PSReadLineOption -HistoryNoDuplicates -MaximumHistoryCount 2000 -Colors @{
         Command = "Cyan"; String = "Yellow"; Comment = "DarkGray"; Error = "Red"; InlinePrediction = "DarkGray"
@@ -1095,6 +1076,8 @@ if ($Host.Name -eq "ConsoleHost" -and (Get-Module PSReadLine)) {
             [Microsoft.PowerShell.PSConsoleReadLine]::GetDefaultAddToHistoryOption($line)
         }
     }
+    Set-PSReadLineKeyHandler -Chord Ctrl+d -Function DeleteCharOrExit
+    Set-PSReadLineKeyHandler -Chord Ctrl+c -Function CancelLine
     Set-PSReadLineKeyHandler -Chord Ctrl+u -Function BackwardDeleteLine
     Set-PSReadLineKeyHandler -Chord Ctrl+Delete -Function KillWord
     Set-PSReadLineKeyHandler -Chord Ctrl+LeftArrow -Function BackwardWord
@@ -1127,3 +1110,10 @@ if ($Host.Name -eq "ConsoleHost" -and (Get-Module PSReadLine)) {
         finally { $global:ProfilePromptRedraw = $false }
     }
 }
+# >>> topbar >>>
+# managed by plugin-launcher: removed together with topbar
+if (Get-Command zoxide -ErrorAction SilentlyContinue) { Invoke-Expression (& { (zoxide init powershell | Out-String) }) }
+if (Get-Command rg -ErrorAction SilentlyContinue) { Set-Alias grep rg }
+if (Get-Command eza -ErrorAction SilentlyContinue) { function ll { eza -la --git @args } }
+if (Get-Command bat -ErrorAction SilentlyContinue) { Set-Alias cat bat -Option AllScope -Force; function cats { bat @args } }
+# <<< topbar <<<

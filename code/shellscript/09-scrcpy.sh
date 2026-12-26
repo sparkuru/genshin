@@ -68,22 +68,53 @@ find_device_profile() {
 	return 1
 }
 
+stream_scrcpy_log() {
+	local line status="" width=0
+	local fps_pattern='^INFO:[[:space:]]+([0-9]+ fps( \(\+[0-9]+ frames? skipped\))?)[[:space:]]*$'
+
+	trap 'printf "\n"; exit 130' INT
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		line=${line%$'\r'}
+		if [[ "$line" =~ $fps_pattern ]]; then
+			status=${BASH_REMATCH[1]}
+			printf '\r%-*s' "$width" "$status"
+			width=${#status}
+		else
+			if ((width)); then
+				printf '\r%*s\r' "$width" ''
+				width=0
+			fi
+			printf '%s\n' "$line"
+		fi
+	done
+	if ((width)); then
+		printf '\n'
+	fi
+}
+
 select_connected_device() {
 	local adb_output serial state details selection index device_count=0
 	local -a serials=() descriptions=()
 
-	if ! adb_output=$(adb devices -l); then
-		printf 'Error: failed to list ADB devices.\n' >&2
-		return 2
-	fi
-
-	while read -r serial state details; do
-		if [[ "$state" == "device" ]]; then
-			serials+=("$serial")
-			descriptions+=("$serial $state${details:+ $details}")
-			device_count=$((device_count + 1))
+	local attempt show_mode=$1
+	# A cold ADB server may answer before USB registration finishes.
+	for ((attempt = 0; attempt <= 10; attempt++)); do
+		if ! adb_output=$(adb devices -l); then
+			printf 'Error: failed to list ADB devices.\n' >&2
+			return 2
 		fi
-	done <<<"$adb_output"
+		while read -r serial state details; do
+			if [[ "$state" == "device" ]]; then
+				serials+=("$serial")
+				descriptions+=("$serial $state${details:+ $details}")
+				device_count=$((device_count + 1))
+			fi
+		done <<<"${adb_output//$'\r'/}"
+		if ((device_count || show_mode || attempt == 10)); then
+			break
+		fi
+		sleep 0.2
+	done
 
 	if ((device_count == 0)); then
 		return 1
@@ -117,6 +148,7 @@ select_connected_device() {
 
 main() {
 	local device connected_device selection_status device_identifier profile_config window_width window_height keyboard_mode show_mode=0 device_arg=""
+	local -a command_args video_options=(--max-size=1280 --max-fps=60 --video-bit-rate=3M)
 
 	for arg in "$@"; do
 		case "$arg" in
@@ -157,7 +189,7 @@ main() {
 			fi
 			printf 'Using supplied IP address: %s\n' "$device"
 		fi
-	elif connected_device=$(select_connected_device); then
+	elif connected_device=$(select_connected_device "$show_mode"); then
 		device=$connected_device
 		printf 'Using connected device: %s\n' "$device"
 	else
@@ -180,6 +212,7 @@ main() {
 		printf 'Detected device identifier: %s\n' "$device_identifier"
 		if profile_config=$(find_device_profile "$device_identifier"); then
 			IFS='|' read -r window_width window_height keyboard_mode <<<"$profile_config"
+			video_options=()
 			printf 'Using device profile: %s.\n' "$device_identifier"
 		else
 			printf 'Using default configuration.\n'
@@ -191,6 +224,19 @@ main() {
 			printf 'Device identifier unavailable; using default configuration.\n'
 		fi
 	fi
+
+	local live_fps=0
+	if [[ -t 1 && -t 2 ]] && ((${#video_options[@]})); then
+		video_options+=(--print-fps)
+		live_fps=1
+	fi
+	command_args=(
+		--serial "$device"
+		--keyboard="$keyboard_mode"
+		--turn-screen-off --stay-awake --no-audio --no-audio-playback
+		--window-width="$window_width" --window-height="$window_height"
+		"${video_options[@]}"
+	)
 
 	if ((show_mode)); then
 		printf '\n========== All Parameters ==========\n'
@@ -215,21 +261,17 @@ main() {
 		fi
 		printf -- '------------------------------------\n'
 		printf 'scrcpy command:\n'
-		printf '  scrcpy --serial "%s" --keyboard="%s" --turn-screen-off --stay-awake --no-audio --no-audio-playback --window-width="%s" --window-height="%s"\n' \
-			"$device" "$keyboard_mode" "$window_width" "$window_height"
-		printf '====================================\n'
+		printf '  scrcpy'
+		printf ' %q' "${command_args[@]}"
+		printf '\n====================================\n'
 		return 0
 	fi
 
-	exec scrcpy \
-		--serial "$device" \
-		--keyboard="$keyboard_mode" \
-		--turn-screen-off \
-		--stay-awake \
-		--no-audio \
-		--no-audio-playback \
-		--window-width="$window_width" \
-		--window-height="$window_height"
+	if ((live_fps)); then
+		scrcpy "${command_args[@]}" 2>&1 | stream_scrcpy_log
+	else
+		exec scrcpy "${command_args[@]}"
+	fi
 }
 
 main "$@"

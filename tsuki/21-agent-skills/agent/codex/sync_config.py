@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from datetime import date, time
-import fcntl
 from io import StringIO
 import json
 import os
@@ -15,6 +14,10 @@ import tempfile
 import tomllib
 from typing import Iterator
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 BLOCK_START = "# THIS BLOCK WILL BE OVERWRITTEN BY SCRIPTS"
 BLOCK_END = "# BLOCK END"
@@ -383,7 +386,7 @@ def _snapshot(target: Path, backup: Path) -> tuple[bytes | None, int]:
     if target.is_symlink() or (target.exists() and not target.is_file()):
         raise ValueError(f"{target}: expected a regular configuration file")
     if not target.exists():
-        return None, 0o600
+        return None, 0o666 if os.name == "nt" else 0o600
     shutil.copy2(target, backup)
     return backup.read_bytes(), stat.S_IMODE(backup.stat().st_mode)
 
@@ -473,12 +476,18 @@ def main() -> int:
     """Run the TOML update while holding the Codex directory lock."""
     try:
         manifest, target = map(Path, sys.argv[1:])
-        lock = os.open(target, os.O_RDONLY)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            _sync(manifest, target)
-        finally:
-            os.close(lock)
+        if os.name == "nt":
+            with (target / ".codex-sync.lock").open("a+b") as lock:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                _sync(manifest, target)
+        else:
+            fd = os.open(target, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                _sync(manifest, target)
+            finally:
+                os.close(fd)
     except (OSError, AttributeError, KeyError, TypeError, ValueError) as error:
         sys.stderr.write(f"Error: {error}\n")
         return 1
