@@ -8,7 +8,9 @@ import inspect
 import json
 import os
 import re
+import shutil
 import sys
+import textwrap
 import tempfile
 import threading
 import time
@@ -33,11 +35,6 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
-
-if sys.platform == "win32":
-    from colorama import init as colorama_init
-
-    colorama_init(autoreset=True)
 
 DEBUG_MODE = False
 MAX_FAVICON_SIZE = 2 * 1024 * 1024
@@ -157,82 +154,140 @@ class CLIStyle:
 
 
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Unified command line argument parser"""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest)(1)
-            return metavar
-        else:
-            parts = []
-            if action.nargs == 0:
-                parts.extend(
-                    map(
-                        lambda x: CLIStyle.color(x, CLIStyle.COLORS["SUB_TITLE"]),
-                        action.option_strings,
-                    )
-                )
-            else:
-                default = action.dest.upper()
-                args_string = self._format_args(action, default)
-                for option_string in action.option_strings:
-                    parts.append(
-                        CLIStyle.color(
-                            f"{option_string} {args_string}",
-                            CLIStyle.COLORS["SUB_TITLE"],
-                        )
-                    )
-            return ", ".join(parts)
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
 
-    def format_help(self) -> str:
-        formatter = self._get_formatter()
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
 
-        # Add description
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
+        )
+
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
             )
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
 
-        # Add usage
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
 
-        # Add parameter groups
-        formatter.add_text(
-            CLIStyle.color("\nOptional Arguments:", CLIStyle.COLORS["TITLE"])
-        )
-        for action_group in self._action_groups:
-            formatter.start_section(action_group.title)
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
 
-        # Add examples and notes
-        if self.epilog:
-            formatter.add_text(self.epilog)
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if action.choices and not action.metavar:
+                value = "{" + ",".join(map(str, action.choices)) + "}"
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
 
-        return formatter.format_help()
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
 
-
-def create_example_text(
-    script_name: str,
-    examples: list[tuple[str, str]],
-    notes: list[str] | None = None,
-) -> str:
-    """Create unified example text"""
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-
-    for desc, cmd in examples:
-        text += f"\n  {CLIStyle.color(f'# {desc}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += (
-            f"\n  {CLIStyle.color(f'{script_name} {cmd}', CLIStyle.COLORS['CONTENT'])}"
-        )
-        text += "\n"
-
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
-
-    return text
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 @dataclass(frozen=True)
@@ -982,7 +1037,6 @@ def positive_int(value: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Run the command-line interface and return a process status code."""
-    script_name = os.path.basename(sys.argv[0])
 
     # Define examples and notes
     examples = [
@@ -1023,18 +1077,30 @@ def main(argv: list[str] | None = None) -> int:
     ]
 
     parser = ColoredArgumentParser(
-        description="Shodan CLI Tool",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(script_name, examples, notes),
+        title="Shodan CLI Tool",
+        description="Manage Shodan configuration, search results and favicon hashes.",
+        synopsis="[--log] COMMAND ...",
+        no_args="Show this help and exit with status 0.",
+        examples=tuple(examples),
+        notes=tuple(notes),
     )
 
     # Add global parameters
     parser.add_argument("--log", action="store_true", help="Enable debug logging")
 
-    subparsers = parser.add_subparsers(dest="command", help="Commands")
+    subparsers = parser.add_subparsers(
+        dest="command", prog=parser.prog, help="Commands"
+    )
 
     # init command
-    init_parser = subparsers.add_parser("init", help="Initialize API key")
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Initialize API key",
+        group="Configuration",
+        description="Initialize the Shodan API key.",
+        synopsis="[API_KEY]",
+        examples=(("Show initialization help", "--help"),),
+    )
     init_parser.add_argument(
         "api_key",
         nargs="?",
@@ -1045,39 +1111,10 @@ def main(argv: list[str] | None = None) -> int:
     search_parser = subparsers.add_parser(
         "search",
         help="Search Shodan",
-        description="Search Shodan for specific terms",
-        epilog=f"""
-{CLIStyle.color("Examples:", CLIStyle.COLORS["SUB_TITLE"])}
-  {CLIStyle.color("# Basic search", CLIStyle.COLORS["EXAMPLE"])}
-  {script_name} search "apache country:cn"
-  
-  {CLIStyle.color("# Search with quotes", CLIStyle.COLORS["EXAMPLE"])}
-  {script_name} search 'http.html:"hello world"'
-  {script_name} search 'http.favicon.hash:"-620522584"'
-  
-  {CLIStyle.color("# Cache control", CLIStyle.COLORS["EXAMPLE"])}
-  {script_name} search "nginx port:443" --no-cache
-  {script_name} search "apache" --delete-cache
-  
-  {CLIStyle.color("# Pagination (Paid API only)", CLIStyle.COLORS["EXAMPLE"])}
-  {script_name} search "nginx" --page 2
-  {script_name} search "apache country:cn" --page 3
-
-  {CLIStyle.color("# Limit results", CLIStyle.COLORS["EXAMPLE"])}
-  {script_name} search "nginx" --limit 10
-  
-  {CLIStyle.color("# Headerless TSV for automation", CLIStyle.COLORS["EXAMPLE"])}
-  {script_name} search "apache" --raw
-  {CLIStyle.color("# Fields: index, ip, port, hostnames, product, version, transport,", CLIStyle.COLORS["CONTENT"])}
-  {CLIStyle.color("#         organization, city, country, last_seen", CLIStyle.COLORS["CONTENT"])}
-
-  {CLIStyle.color("# JSON output for scripts", CLIStyle.COLORS["EXAMPLE"])}
-  {script_name} search "apache" --format json
-
-  {CLIStyle.color("# IPv4-only search", CLIStyle.COLORS["EXAMPLE"])}
-  {script_name} search "apache" --ipv4-only
-""",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        group="Search",
+        description="Search Shodan for specific terms.",
+        synopsis="[options] QUERY ...",
+        examples=(("Show search help", "--help"),),
     )
     search_parser.add_argument(
         "query", nargs="+", help="Search query (use quotes for complex queries)"
@@ -1128,30 +1165,27 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # info command
-    subparsers.add_parser("info", help="Show Shodan API information and config")
+    subparsers.add_parser(
+        "info",
+        help="Show Shodan API information and config",
+        group="Configuration",
+        description="Show Shodan API information and configuration.",
+        synopsis="",
+        examples=(("Show command help", "--help"),),
+    )
 
     # hash command
     hash_parser = subparsers.add_parser(
         "hash",
         help="Calculate favicon hash for Shodan searches",
-        description="Calculate favicon hash for Shodan searches",
-        epilog=f"""
-{CLIStyle.color("Examples:", CLIStyle.COLORS["SUB_TITLE"])}
-  {CLIStyle.color("# Calculate hash from local file", CLIStyle.COLORS["EXAMPLE"])}
-  {script_name} hash /path/to/favicon.ico
-  
-  {CLIStyle.color("# Calculate hash from URL", CLIStyle.COLORS["EXAMPLE"])}
-  {script_name} hash https://example.com/favicon.ico
-  
-  {CLIStyle.color("# Calculate hash from website (auto-detect favicon)", CLIStyle.COLORS["EXAMPLE"])}
-  {script_name} hash https://example.com
-
-{CLIStyle.color("Notes:", CLIStyle.COLORS["SUB_TITLE"])}
-  {CLIStyle.color("- For URLs, if the provided path is not a valid favicon,", CLIStyle.COLORS["CONTENT"])}
-  {CLIStyle.color("  the tool will try to find favicon at standard locations", CLIStyle.COLORS["CONTENT"])}
-  {CLIStyle.color("- Supported favicon formats: .ico, .png", CLIStyle.COLORS["CONTENT"])}
-""",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        group="Search",
+        description="Calculate a favicon hash for Shodan searches.",
+        synopsis="PATH_OR_URL",
+        examples=(("Show hash help", "--help"),),
+        notes=(
+            "If a URL does not point to a valid favicon, the tool checks standard locations.",
+            "Supported favicon formats: .ico, .png",
+        ),
     )
     hash_parser.add_argument(
         "path_or_url", help="Path to local favicon file or URL (can be website URL)"
@@ -1575,6 +1609,11 @@ def _get_base_url(url: str) -> str:
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        from colorama import init as colorama_init
+
+        colorama_init(autoreset=True)
+
     try:
         sys.exit(main())
     except KeyboardInterrupt:

@@ -6,14 +6,10 @@ import argparse
 import os
 import re
 import shlex
+import shutil
 import sys
-import toml
-from typing import Any, Dict, List, Optional, Tuple
-
-if sys.platform == "win32":
-    from colorama import init as colorama_init
-
-    colorama_init(autoreset=True)
+import textwrap
+from typing import Any, Dict, List, Optional, TextIO, Tuple
 
 DEBUG_MODE = False
 TLDR_EXTENSION = ".tldr"
@@ -93,13 +89,26 @@ class CLIStyle:
     }
 
     @staticmethod
-    def color(text: str = "", color_code: int = None) -> str:
+    def color(
+        text: str = "", color_code: Optional[int] = None, *, stream: Optional[TextIO] = None
+    ) -> str:
+        if stream is None:
+            stream = sys.stdout
+        if not stream.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return text
         if color_code is None:
             color_code = CLIStyle.COLORS["CONTENT"]
         return CLIStyle._COLOR_TABLE[color_code].format(text)
 
 
-def debug(*args, file: Optional[str] = None, append: bool = True, **kwargs) -> None:
+def _diagnostic(message: str, *, warning: bool = False) -> None:
+    color = CLIStyle.COLORS["WARNING" if warning else "ERROR"]
+    print(CLIStyle.color(message, color, stream=sys.stderr), file=sys.stderr)
+
+
+def debug(
+    *args: Any, file: Optional[str] = None, append: bool = True, **kwargs: Any
+) -> None:
     """
     Debug logging with file and line number information
 
@@ -125,14 +134,33 @@ def debug(*args, file: Optional[str] = None, append: bool = True, **kwargs) -> N
         kwargs_str = ", ".join([f"{k}={v}" for k, v in kwargs.items()])
         message_parts.append(f"({kwargs_str})")
 
-    message = f"{CLIStyle.color(debug_info, 6)} {' '.join(message_parts)}"
+    prefix = debug_info if file else CLIStyle.color(debug_info, 6, stream=sys.stderr)
+    message = f"{prefix} {' '.join(message_parts)}"
 
     if file:
         mode = "a" if append else "w"
         with open(file, mode, encoding="utf-8") as f:
             f.write(message + "\n")
     else:
-        print(message)
+        print(message, file=sys.stderr)
+
+
+def _load_toml() -> Any:
+    """Only reading and writing configurations requires the TOML package."""
+    try:
+        import toml
+    except ModuleNotFoundError as exc:
+        if exc.name != "toml":
+            raise
+        raise RuntimeError("Install TOML support: pip install toml") from exc
+    return toml
+
+
+def _write_config(path: str, config: Dict[str, Any]) -> None:
+    """Serialize before opening the destination to avoid truncation on encode errors."""
+    content = _load_toml().dumps(config)
+    with open(path, "w", encoding="utf-8") as output:
+        output.write(content)
 
 
 def resolve_config_dir(config_dir: Optional[str] = None) -> str:
@@ -180,94 +208,144 @@ def normalize_args_for_target_fallback(args: List[str]) -> List[str]:
 
 
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Argument parser with colored output formatting"""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def __init__(self, *args, **kwargs):
-        """Capture optional config directory for display in help output"""
-        self.config_dir = kwargs.pop("config_dir", None)
-        self.show_config_in_help = kwargs.pop("show_config_in_help", False)
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: Tuple[Tuple[str, str], ...] = (),
+        notes: Tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
 
-    def _format_action_invocation(self, action):
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest)(1)
-            return metavar
-        else:
-            parts = []
-            if action.nargs == 0:
-                parts.extend(
-                    map(
-                        lambda x: CLIStyle.color(x, CLIStyle.COLORS["SUB_TITLE"]),
-                        action.option_strings,
-                    )
-                )
-            else:
-                default = action.dest.upper()
-                args_string = self._format_args(action, default)
-                for option_string in action.option_strings:
-                    parts.append(
-                        CLIStyle.color(
-                            f"{option_string} {args_string}",
-                            CLIStyle.COLORS["SUB_TITLE"],
-                        )
-                    )
-            return ", ".join(parts)
+    def print_help(self, file: Optional[TextIO] = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
 
-    def format_help(self):
-        formatter = self._get_formatter()
-
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
-            )
-
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-
-        if self.show_config_in_help:
-            formatter.add_text(
-                CLIStyle.color("Config directory: ", CLIStyle.COLORS["SUB_TITLE"])
-                + CLIStyle.color(
-                    resolve_config_dir(self.config_dir), CLIStyle.COLORS["CONTENT"]
-                )
-            )
-
-        formatter.add_text(CLIStyle.color("\nOptions:", CLIStyle.COLORS["TITLE"]))
-        for action_group in self._action_groups:
-            formatter.start_section(action_group.title)
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
-
-        if self.epilog:
-            formatter.add_text(self.epilog)
-
-        return formatter.format_help()
-
-
-def create_example_text(
-    script_name: str, examples: List[tuple], notes: Optional[List[str]] = None
-) -> str:
-    """Generate formatted example text for help output"""
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-
-    for desc, cmd in examples:
-        text += f"\n  {CLIStyle.color(f'# {desc}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += (
-            f"\n  {CLIStyle.color(f'{script_name} {cmd}', CLIStyle.COLORS['CONTENT'])}"
+    def format_help(self, stream: Optional[TextIO] = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
         )
-        text += "\n"
 
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
 
-    return text
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
+
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
+
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 class TLDRParser:
     """TLDR configuration file parser and formatter"""
 
-    def __init__(self, config_dir: str = None):
+    def __init__(self, config_dir: Optional[str] = None) -> None:
         """Initialize parser with configuration directory"""
         self.config_dir = resolve_config_dir(config_dir)
         debug("Initialized TLDRParser", config_dir=self.config_dir)
@@ -520,38 +598,34 @@ class TLDRParser:
     def parse_config(self, config_file: str) -> Optional[Dict[str, Any]]:
         """Parse TOML configuration file and validate structure"""
         try:
-            debug("Parsing config file", file=config_file)
+            debug("Parsing config file", path=config_file)
             with open(config_file, "r", encoding="utf-8") as f:
-                config = toml.load(f)
+                config = _load_toml().load(f)
 
             if "meta" not in config:
-                print(
-                    CLIStyle.color(
-                        f"Error: Missing 'meta' section in {config_file}",
-                        CLIStyle.COLORS["ERROR"],
-                    )
-                )
+                _diagnostic(f"Error: Missing 'meta' section in {config_file}")
                 return None
 
+            if not isinstance(config["meta"], dict):
+                raise ValueError("'meta' must be a table")
+            for section in ("hit", "examples"):
+                entries = config.get(section, [])
+                if not isinstance(entries, list) or not all(
+                    isinstance(entry, dict) for entry in entries
+                ):
+                    raise ValueError(f"'{section}' must be an array of tables")
+
             if "examples" not in config:
-                print(
-                    CLIStyle.color(
-                        f"Warning: No 'examples' section in {config_file}",
-                        CLIStyle.COLORS["WARNING"],
-                    )
+                _diagnostic(
+                    f"Warning: No 'examples' section in {config_file}", warning=True
                 )
                 config["examples"] = []
 
             debug("Config parsed successfully", examples_count=len(config["examples"]))
             return config
 
-        except Exception as e:
-            print(
-                CLIStyle.color(
-                    f"Error parsing config file {config_file}: {str(e)}",
-                    CLIStyle.COLORS["ERROR"],
-                )
-            )
+        except (OSError, ValueError, RuntimeError) as e:
+            _diagnostic(f"Error parsing config file {config_file}: {e}")
             return None
 
     def format_output(self, config: Dict[str, Any]) -> str:
@@ -606,7 +680,7 @@ class TLDRParser:
 class TLDRTool:
     """Main TLDR application interface"""
 
-    def __init__(self, config_dir: str = None):
+    def __init__(self, config_dir: Optional[str] = None) -> None:
         """Initialize TLDR tool with parser"""
         self.parser = TLDRParser(config_dir)
         debug("Initialized TLDRTool")
@@ -664,8 +738,7 @@ class TLDRTool:
 
         os.makedirs(os.path.dirname(config_file), exist_ok=True)
 
-        with open(config_file, "w", encoding="utf-8") as f:
-            toml.dump(default_config, f)
+        _write_config(config_file, default_config)
 
         debug("Created default config file", path=config_file)
 
@@ -679,11 +752,8 @@ class TLDRTool:
             config_file = os.path.join(
                 self.parser.config_dir, f"{command}{TLDR_EXTENSION}"
             )
-            print(
-                CLIStyle.color(
-                    f"Configuration file not found, creating: {config_file}",
-                    CLIStyle.COLORS["WARNING"],
-                )
+            _diagnostic(
+                f"Configuration file not found, creating: {config_file}", warning=True
             )
             self._create_default_config(command, config_file)
 
@@ -702,8 +772,7 @@ class TLDRTool:
 
             config["hit"].append(new_example)
 
-            with open(config_file, "w", encoding="utf-8") as f:
-                toml.dump(config, f)
+            _write_config(config_file, config)
 
             print(
                 CLIStyle.color(
@@ -714,11 +783,7 @@ class TLDRTool:
             return True
 
         except Exception as e:
-            print(
-                CLIStyle.color(
-                    f"Error adding example: {str(e)}", CLIStyle.COLORS["ERROR"]
-                )
-            )
+            _diagnostic(f"Error adding example: {str(e)}")
             return False
 
     def delete_hit(self, command: str, index: int) -> bool:
@@ -727,12 +792,7 @@ class TLDRTool:
 
         config_file = self.parser.find_config_file(command)
         if not config_file:
-            print(
-                CLIStyle.color(
-                    f"Error: No configuration found for command '{command}'",
-                    CLIStyle.COLORS["ERROR"],
-                )
-            )
+            _diagnostic(f"Error: No configuration found for command '{command}'")
             return False
 
         try:
@@ -741,24 +801,18 @@ class TLDRTool:
                 return False
 
             if "hit" not in config or not config["hit"]:
-                print(
-                    CLIStyle.color("No hit entries found", CLIStyle.COLORS["WARNING"])
-                )
+                _diagnostic("No hit entries found", warning=True)
                 return False
 
             if index < 1 or index > len(config["hit"]):
-                print(
-                    CLIStyle.color(
-                        f"Invalid index: {index}. Valid range: 1-{len(config['hit'])}",
-                        CLIStyle.COLORS["ERROR"],
-                    )
+                _diagnostic(
+                    f"Invalid index: {index}. Valid range: 1-{len(config['hit'])}"
                 )
                 return False
 
             config["hit"].pop(index - 1)
 
-            with open(config_file, "w", encoding="utf-8") as f:
-                toml.dump(config, f)
+            _write_config(config_file, config)
 
             print(
                 CLIStyle.color(
@@ -769,11 +823,7 @@ class TLDRTool:
             return True
 
         except Exception as e:
-            print(
-                CLIStyle.color(
-                    f"Error deleting entry: {str(e)}", CLIStyle.COLORS["ERROR"]
-                )
-            )
+            _diagnostic(f"Error deleting entry: {str(e)}")
             return False
 
     def show_help(self, command: str, delete_index: Optional[int] = None) -> bool:
@@ -791,17 +841,9 @@ class TLDRTool:
                 self._display_matching_commands(command, matches)
                 return True
 
-            print(
-                CLIStyle.color(
-                    f"No configuration found for '{command}'",
-                    CLIStyle.COLORS["ERROR"],
-                )
-            )
-            print(
-                CLIStyle.color(
-                    f"Looking for: {command}{TLDR_EXTENSION} in {self.parser.config_dir} or current directory",
-                    CLIStyle.COLORS["CONTENT"],
-                )
+            _diagnostic(f"No configuration found for '{command}'")
+            _diagnostic(
+                f"Looking for: {command}{TLDR_EXTENSION} in {self.parser.config_dir} or current directory"
             )
             return False
 
@@ -822,7 +864,7 @@ class TLDRTool:
         print(output)
         return True
 
-    def list_available(self, query: str = None) -> None:
+    def list_available(self, query: Optional[str] = None) -> None:
         """Display available TLDR configurations, optionally filtered by substring"""
         debug("Listing available configurations", query=query)
 
@@ -865,149 +907,138 @@ class TLDRTool:
 
 def main() -> int:
     """Application entry point and command line interface"""
-    script_name = os.path.basename(sys.argv[0])
-
-    examples = [
-        ("List available configurations by default", ""),
-        ("Show help without explicit help subcommand", "7z"),
-        ("Show help for ip command", "help ip"),
-        ("Show help for git command", "help git"),
-        ("Substring match: auto-resolve or list candidates", "help i"),
-        ("Delete hit entry at index 3", "help uv --delete 3"),
-        ("List available configurations explicitly", "list/ls"),
-        ("List commands matching pattern", "list i"),
-        (
-            "Add command example",
-            'add magick --cmd "magick -resize 256x256 src.png dst.ico" --desc "Resize and convert"',
-        ),
-        ("Use custom config directory", "--config-dir /dir/path/to/*.tldr help ip"),
-        ("Show current config directory", "--show-config"),
-    ]
-
-    notes = [
-        "Configuration files should be named <command>.tldr and use TOML format",
-        "Default config directory is ~/.config/tldr",
-        "Running without a command lists available configurations",
-        "If the first non-option argument is not a TLDR command, it is treated as help COMMAND",
-        "Use --log to enable debug mode for troubleshooting",
-    ]
-
-    parser = ColoredArgumentParser(
-        description=CLIStyle.color(
-            "TLDR - Quick command reference tool", CLIStyle.COLORS["TITLE"]
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(script_name, examples, notes),
-        show_config_in_help=True,
-    )
+    if sys.platform == "win32":
+        try:
+            from colorama import init as colorama_init
+        except ModuleNotFoundError:
+            pass
+        else:
+            colorama_init(autoreset=True)
 
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--config-dir", type=str)
     pre_args, _ = pre_parser.parse_known_args()
-    parser.config_dir = pre_args.config_dir
+
+    examples = [
+        ("List available configurations", ""),
+        ("Look up a command directly", "7z"),
+        ("Show examples for git", "help git"),
+        ("List commands containing i", "ls i"),
+        ("Save a command example", 'add git -c "git status" -d "Show changes"'),
+        ("Use a custom directory", "--config-dir ./refs help ip"),
+        ("Show the current directory setting", "--show-config"),
+    ]
+    notes = [
+        f"Config directory: {resolve_config_dir(pre_args.config_dir)}",
+        "The default directory is ~/.config/tldr. Store each command in a TOML file named <command>.tldr.",
+        "An unrecognized command name is shorthand for help COMMAND.",
+    ]
+
+    parser = ColoredArgumentParser(
+        title="TLDR",
+        description="Look up and save command examples in local TOML files.",
+        synopsis="[options] [COMMAND ...]",
+        no_args="List available configurations.",
+        examples=tuple(examples),
+        notes=tuple(notes),
+    )
 
     parser.add_argument("--log", action="store_true", help="Enable debug logging")
     parser.add_argument(
         "--config-dir",
         type=str,
-        metavar=CLIStyle.color("DIR", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color(
-            "Custom configuration directory", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="DIR",
+        help="Custom configuration directory",
     )
     parser.add_argument(
         "--show-config",
         action="store_true",
-        help=CLIStyle.color(
-            "Display current configuration directory", CLIStyle.COLORS["CONTENT"]
-        ),
+        help="Display current configuration directory",
     )
 
     subparsers = parser.add_subparsers(dest="command", help="Commands")
 
     help_parser = subparsers.add_parser(
         "help",
-        help=CLIStyle.color("Show help for a command", CLIStyle.COLORS["CONTENT"]),
-        description=CLIStyle.color(
-            "Display TLDR help for specified command", CLIStyle.COLORS["TITLE"]
+        group="Lookup",
+        help="Show examples for a command",
+        description="Look up a command by name or substring.",
+        synopsis="COMMAND [--delete INDEX]",
+        examples=(
+            ("Show examples for ip", "ip"),
+            ("Search by substring", "i"),
+            ("Delete the third entry", "uv --delete 3"),
         ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        notes=(
+            "A unique substring match opens the command. Multiple matches are listed.",
+        ),
     )
     help_parser.add_argument(
         "target_command",
-        metavar=CLIStyle.color("COMMAND", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color("Command to show help for", CLIStyle.COLORS["CONTENT"]),
+        metavar="COMMAND",
+        help="Command to show help for",
     )
     help_parser.add_argument(
         "--delete",
         type=int,
-        metavar=CLIStyle.color("INDEX", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color(
-            "Delete hit entry at specified index", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="INDEX",
+        help="Delete the entry at this index (starting at 1)",
     )
 
-    list_parser = subparsers.add_parser(
-        "list",
-        help=CLIStyle.color(
-            "List available configurations", CLIStyle.COLORS["CONTENT"]
-        ),
-        description=CLIStyle.color(
-            "List all available TLDR configurations", CLIStyle.COLORS["TITLE"]
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    list_parser.add_argument(
-        "query",
-        nargs="?",
-        default=None,
-        metavar=CLIStyle.color("PATTERN", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color("Filter commands by substring", CLIStyle.COLORS["CONTENT"]),
-    )
-    ls_parser = subparsers.add_parser(
-        "ls",
-        help=argparse.SUPPRESS,
-        description=list_parser.description,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    ls_parser.add_argument(
-        "query",
-        nargs="?",
-        default=None,
-        metavar=CLIStyle.color("PATTERN", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color("Filter commands by substring", CLIStyle.COLORS["CONTENT"]),
-    )
+    for name in ("list", "ls"):
+        list_parser = subparsers.add_parser(
+            name,
+            group="Lookup",
+            help="List available configurations (alias: ls)"
+            if name == "list"
+            else argparse.SUPPRESS,
+            description="List configured commands, optionally filtered by substring.",
+            synopsis="[PATTERN]",
+            examples=(
+                ("List all commands", ""),
+                ("Find commands containing git", "git"),
+            ),
+        )
+        list_parser.add_argument(
+            "query",
+            nargs="?",
+            default=None,
+            metavar="PATTERN",
+            help="Filter commands by substring",
+        )
 
     add_parser = subparsers.add_parser(
         "add",
-        help=CLIStyle.color(
-            "Add command example to configuration", CLIStyle.COLORS["CONTENT"]
+        group="Editing",
+        help="Save a command example",
+        description="Add an example to a command's configuration.",
+        synopsis="NAME --cmd COMMAND [--desc DESCRIPTION]",
+        examples=(
+            ("Save a git example", 'git -c "git status" -d "Show changes"'),
+            (
+                "Save an image conversion example",
+                'magick --cmd "magick -resize 256x256 src.png dst.ico" --desc "Resize and convert"',
+            ),
         ),
-        description=CLIStyle.color(
-            "Add new command example to TLDR configuration", CLIStyle.COLORS["TITLE"]
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     add_parser.add_argument(
         "--cmd",
         "-c",
         required=True,
-        metavar=CLIStyle.color("COMMAND", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color("Command to add", CLIStyle.COLORS["CONTENT"]),
+        metavar="COMMAND",
+        help="Command to add",
     )
     add_parser.add_argument(
         "--desc",
         "-d",
         default="",
-        metavar=CLIStyle.color("DESCRIPTION", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color("Command description", CLIStyle.COLORS["CONTENT"]),
+        metavar="DESCRIPTION",
+        help="Command description",
     )
     add_parser.add_argument(
         "command_name",
-        metavar=CLIStyle.color("NAME", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color(
-            "Target command name (e.g., magick, git)", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="NAME",
+        help="Target command name (e.g., magick, git)",
     )
 
     args = parser.parse_args(normalize_args_for_target_fallback(sys.argv[1:]))
@@ -1041,24 +1072,18 @@ def main() -> int:
             success = tldr_tool.add_example(args.command_name, args.cmd, args.desc)
             return 0 if success else 1
         else:
-            print(
-                CLIStyle.color(
-                    f"Unknown command: {args.command}", CLIStyle.COLORS["ERROR"]
-                )
-            )
+            _diagnostic(f"Unknown command: {args.command}")
             return 1
 
     except KeyboardInterrupt:
-        print(
-            CLIStyle.color("\nOperation cancelled by user", CLIStyle.COLORS["WARNING"])
-        )
-        return 0
+        _diagnostic("\nOperation cancelled by user", warning=True)
+        return 130
     except Exception as e:
         if DEBUG_MODE:
             import traceback
 
             traceback.print_exc()
-        print(CLIStyle.color(f"\nError: {str(e)}", CLIStyle.COLORS["ERROR"]))
+        _diagnostic(f"\nError: {str(e)}")
         return 1
 
 

@@ -2,13 +2,13 @@
 # pip install ifaddr colorama legacy-cgi
 
 import argparse
-import atexit
 import base64
 from contextlib import contextmanager
 from dataclasses import dataclass
 import http.client
 import http.server
 import html
+from importlib import import_module
 import io
 import inspect
 import ipaddress
@@ -26,27 +26,21 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import traceback
 import webbrowser
-from typing import BinaryIO, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, BinaryIO, Dict, Iterator, List, Optional, TextIO, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-import cgi
-import ifaddr
-
-if sys.platform == "win32":
-    from colorama import init as colorama_init
-
-    colorama_init(autoreset=True)
+if TYPE_CHECKING:
+    import cgi
 
 DEBUG_MODE = False
 BATCH_MODE = False
-SERVER_INSTANCE = None
 DEFAULT_PORT = 7888
 PORTAL_NAME = "HTTP-based FILE TRANSFER PORTAL"
-EXIT_EVENT = threading.Event()
 LOCAL_IPS = set()
 PASTEBIN_ENDPOINT = "/__pastebin"
 MAX_PASTEBIN_BYTES = 1024 * 1024
@@ -443,8 +437,14 @@ class CLIStyle:
     }
 
     @staticmethod
-    def color(text: str = "", color: int = None) -> str:
-        """Unified color processing function"""
+    def color(
+        text: str = "", color: Optional[int] = None, stream: Optional[TextIO] = None
+    ) -> str:
+        """Only emit ANSI for an interactive destination that supports color."""
+        if stream is None:
+            stream = sys.stdout
+        if not stream.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return text
         if color is None:
             color = CLIStyle.COLORS["CONTENT"]
         color_table = {
@@ -461,33 +461,33 @@ class CLIStyle:
         return color_table[color].format(text)
 
 
-def debug(*args, file: Optional[str] = None, append: bool = True, **kwargs) -> None:
+def report_error(message: str) -> None:
+    """Write a diagnostic using stderr's color settings."""
+    print(CLIStyle.color(message, CLIStyle.COLORS["ERROR"], sys.stderr), file=sys.stderr)
+
+
+def debug(
+    *args: object, file: Optional[str] = None, append: bool = True, **kwargs: object
+) -> None:
     """Print debug information with source file and line number."""
     if not DEBUG_MODE:
         return
 
-    frame = inspect.currentframe().f_back
-    info = inspect.getframeinfo(frame)
-
-    file_name = os.path.basename(info.filename)
-    output = f"{CLIStyle.color(file_name, CLIStyle.COLORS['SUCCESS'])}: {CLIStyle.color(str(info.lineno), CLIStyle.COLORS['WARNING'])} {CLIStyle.color('|', CLIStyle.COLORS['TITLE'])} "
-
-    for i, arg in enumerate(args):
-        arg_str = str(arg)
-        output += f"{CLIStyle.color(arg_str, CLIStyle.COLORS['SUB_TITLE'])} "
-
-    for k, v in kwargs.items():
-        output += f"{CLIStyle.color(k + '=', 6)}{CLIStyle.color(str(v), CLIStyle.COLORS['SUB_TITLE'])} "
-
-    output += "\n"
-
+    frame = inspect.currentframe()
+    caller = frame.f_back if frame else None
+    location = (
+        f"{os.path.basename(caller.f_code.co_filename)}:{caller.f_lineno}"
+        if caller else "unknown"
+    )
+    del caller, frame
+    parts = [location, "|", *(str(arg) for arg in args)]
+    parts.extend(f"{key}={value}" for key, value in kwargs.items())
+    output = " ".join(parts)
     if file:
-        mode = "a" if append else "w"
-        with open(file, mode) as f:
-            clean_output = re.sub(r"\033\[\d+;\d+m|\033\[0m", "", output)
-            f.write(clean_output)
+        with open(file, "a" if append else "w") as log:
+            print(output, file=log)
     else:
-        print(output, end="")
+        print(CLIStyle.color(output, CLIStyle.COLORS["SUB_TITLE"], sys.stderr), file=sys.stderr)
 
 
 def access_log(
@@ -639,31 +639,6 @@ def get_request_ip(handler: http.server.BaseHTTPRequestHandler) -> str:
     return fallback
 
 
-def emergency_exit():
-    """Force process termination with extreme prejudice"""
-    debug("Emergency exit called")
-    global SERVER_INSTANCE
-    if SERVER_INSTANCE:
-        try:
-            SERVER_INSTANCE.socket.close()
-        except Exception:
-            pass
-    try:
-        print(CLIStyle.color("Server stopped", CLIStyle.COLORS["SUCCESS"]))
-    except Exception:
-        # Avoid reentrant stdout errors during signal/shutdown
-        pass
-    # os._exit bypasses cleanup but guarantees termination on all platforms
-    os._exit(0)
-
-
-def force_exit_after(seconds: int = 2):
-    """Schedule a forced exit after specified seconds"""
-    debug(f"Scheduling forced exit in {seconds} seconds")
-    time.sleep(seconds)
-    emergency_exit()
-
-
 def divider(title: str = "", width: int = 80, char: str = "-") -> str:
     """Create a divider with optional centered title."""
     if not title:
@@ -678,6 +653,8 @@ def divider(title: str = "", width: int = 80, char: str = "-") -> str:
 
 def get_all_ips() -> List[str]:
     """Get all local non-loopback IPv4 addresses."""
+    import ifaddr
+
     ips = []
     adapters = ifaddr.get_adapters()
     for adapter in adapters:
@@ -700,23 +677,6 @@ def confirm_action(prompt: str) -> bool:
         return True
     response = input(f"{prompt} (y/n): ").lower().strip()
     return response in ("y", "yes")
-
-
-def signal_handler(sig, frame):
-    """Handle interrupt signals for graceful shutdown."""
-    print(CLIStyle.color("\nShutting down server...", CLIStyle.COLORS["WARNING"]))
-    threading.Thread(target=force_exit_after, args=(1,), daemon=True).start()
-
-    try:
-        global SERVER_INSTANCE, EXIT_EVENT
-        EXIT_EVENT.set()
-        if SERVER_INSTANCE:
-            debug("Signal handler shutting down server")
-            SERVER_INSTANCE.running = False
-    except Exception as e:
-        debug("Error in signal handler", error=str(e))
-
-    emergency_exit()
 
 
 def get_process_using_port(port: int) -> Optional[Tuple[str, str]]:
@@ -814,62 +774,6 @@ def kill_process_by_pid(pid: str) -> bool:
     except Exception as e:
         debug("Error killing process", pid=pid, error=str(e))
         return False
-
-
-class ColoredArgumentParser(argparse.ArgumentParser):
-    """Unified command line argument parser"""
-
-    def _format_action_invocation(self, action):
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest)(1)
-            return metavar
-        else:
-            parts = []
-            if action.nargs == 0:
-                parts.extend(
-                    map(
-                        lambda x: CLIStyle.color(x, CLIStyle.COLORS["SUB_TITLE"]),
-                        action.option_strings,
-                    )
-                )
-            else:
-                default = action.dest.upper()
-                args_string = self._format_args(action, default)
-                for option_string in action.option_strings:
-                    parts.append(
-                        CLIStyle.color(
-                            f"{option_string} {args_string}",
-                            CLIStyle.COLORS["SUB_TITLE"],
-                        )
-                    )
-            return ", ".join(parts)
-
-    def format_help(self):
-        formatter = self._get_formatter()
-
-        # Add description
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
-            )
-
-        # Add usage
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-
-        # Add argument groups
-        formatter.add_text(
-            CLIStyle.color("\nOptional Arguments:", CLIStyle.COLORS["TITLE"])
-        )
-        for action_group in self._action_groups:
-            formatter.start_section(action_group.title)
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
-
-        # Add examples and notes
-        if self.epilog:
-            formatter.add_text(self.epilog)
-
-        return formatter.format_help()
 
 
 class EnhancedHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
@@ -3869,8 +3773,8 @@ if (document.getElementById('pasteSection')) initPasteCliExamples();
         self._write_body(payload)
 
     def _get_multipart_file_items(
-        self, form: cgi.FieldStorage
-    ) -> List[cgi.FieldStorage]:
+        self, form: "cgi.FieldStorage"
+    ) -> List["cgi.FieldStorage"]:
         """Return valid uploaded file fields from a multipart form."""
         if "file" not in form:
             return []
@@ -3888,6 +3792,8 @@ if (document.getElementById('pasteSection')) initPasteCliExamples();
 
     def _handle_multipart_upload(self) -> None:
         """Handle multipart/form-data uploads (browser, curl -F)."""
+        import cgi
+
         form = cgi.FieldStorage(
             fp=self.rfile,
             headers=self.headers,
@@ -4145,59 +4051,26 @@ class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
                 )
             request_handler_class = SingleFileHTTPRequestHandler
         self.running = True
+        self.loop_error: Optional[Exception] = None
         self.timeout = 0.1
         self.root_dir = os.path.realpath(root_dir)
         super().__init__(server_address, request_handler_class)
 
     def shutdown(self) -> None:
-        """Safely shutdown the server"""
-        debug("Server shutdown method called")
+        """Stop the handle_request loop without waiting for serve_forever."""
         self.running = False
-
-        try:
-            super().shutdown()
-        except Exception:
-            debug("Error in server shutdown")
-
-        debug("Server shutdown completed")
 
 
 def run_server(server: ThreadedTCPServer) -> None:
-    """Run server request loop in a separate thread."""
-    debug("Starting server thread")
+    """Poll requests until shutdown, without serve_forever's blocking shutdown."""
     try:
-        while server.running and not EXIT_EVENT.is_set():
-            try:
-                server.handle_request()
-            except Exception as e:
-                debug("Error in handle_request", error=str(e))
-                if not server.running or EXIT_EVENT.is_set():
-                    break
-    except Exception as e:
-        debug("Server thread exception", error=str(e))
+        debug("Starting server thread")
+        while server.running:
+            server.handle_request()
+    except Exception as error:
+        server.loop_error = error
     finally:
-        debug("Server thread exiting")
-
-
-def create_example_text(
-    script_name: str, examples: List[Tuple[str, str]], notes: Optional[List[str]] = None
-) -> str:
-    """Create formatted example text for CLI help output."""
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-
-    for desc, cmd in examples:
-        text += f"\n  {CLIStyle.color(f'# {desc}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += (
-            f"\n  {CLIStyle.color(f'{script_name} {cmd}', CLIStyle.COLORS['CONTENT'])}"
-        )
-        text += "\n"
-
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
-
-    return text
+        server.running = False
 
 
 def safe_port_check(port: int) -> bool:
@@ -4298,14 +4171,11 @@ def ensure_available_port(requested_port: int) -> Optional[int]:
             )
         )
 
-    port_suggestion = requested_port + 1
-    while (
-        not safe_port_check(port_suggestion) and port_suggestion < requested_port + 10
-    ):
-        port_suggestion += 1
-
-    if not safe_port_check(port_suggestion):
-        print(CLIStyle.color("Server startup cancelled", CLIStyle.COLORS["ERROR"]))
+    for port_suggestion in range(requested_port + 1, min(requested_port + 10, 65535) + 1):
+        if safe_port_check(port_suggestion):
+            break
+    else:
+        report_error("Server startup cancelled")
         return None
 
     print(
@@ -4317,7 +4187,7 @@ def ensure_available_port(requested_port: int) -> Optional[int]:
     if confirm_action("Would you like to use the suggested port?"):
         return port_suggestion
 
-    print(CLIStyle.color("Server startup cancelled", CLIStyle.COLORS["ERROR"]))
+    report_error("Server startup cancelled")
     return None
 
 
@@ -4387,12 +4257,8 @@ def handle_generate_service(
             f"  - Logs:   {CLIStyle.color('sudo journalctl -u hftp.service -f', CLIStyle.COLORS['CONTENT'])}"
         )
         return 0
-    except Exception as e:
-        print(
-            CLIStyle.color(
-                f"Error generating service file: {str(e)}", CLIStyle.COLORS["ERROR"]
-            )
-        )
+    except (OSError, UnicodeError) as error:
+        report_error(f"Error generating service file: {error}")
         if DEBUG_MODE:
             traceback.print_exc()
         return 1
@@ -4506,54 +4372,185 @@ def display_server_info(
     )
 
 
-def create_parser() -> ColoredArgumentParser:
+class ColoredArgumentParser(argparse.ArgumentParser):
+    """Use synopsis and example suffixes relative to the current command."""
+
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
+
+    def print_help(self, file: Optional[TextIO] = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
+
+    def format_help(self, stream: Optional[TextIO] = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
+        )
+
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
+
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
+
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
+
+
+def create_parser() -> argparse.ArgumentParser:
     """Describe the legacy server command and the independent upload client."""
     script_name = os.path.basename(sys.argv[0])
-    script_path = os.path.realpath(__file__)
-
-    examples = [
-        ("Basic usage (serve current directory)", ""),
-        ("Custom port", "--port 8080"),
-        ("Serve a specific directory (e.g. project or docs)", "-d /path/to/dir"),
-        ("Serve current dir with --root", "--root ."),
-        ("Share one read-only file", "--file /path/to/file"),
+    examples = (
+        ("Serve the current directory", ""),
+        ("Choose a port", "--port 8080"),
+        ("Use the port shorthand", "8080"),
+        ("Serve a directory", "-d ./docs"),
+        ("Use the root alias", "--root ."),
+        ("Share one read-only file", "--file report.pdf"),
         ("Disable writes and pastebin", "--no-upload --no-delete --no-pastebin"),
-        ("Upload multiple files", "upload -H http://host:7888 /path/1 /path/2"),
-        ("Debug mode", "--debug"),
-        ("Batch mode (auto-confirm)", "--batch"),
-        ("Generate systemd service file", "--generate-service --port 8080"),
-        ("Quick start with preview", "--port 8000 --preview"),
-    ]
-
-    notes = [
-        "Files are served from the specified root directory (default: current directory)",
-        "Use -d/--directory/-r/--root to change the server root directory",
-        "Uploads are allowed by default",
-        "Single-file mode allows only downloads and optional file previews",
-        "Each feature supports --FEATURE and --no-FEATURE; disabling download also disables preview",
-        "Upload accepts files only, overwrites matching names, and reports partial failures",
-        "Use a browser to access the server and view/upload files",
-        "Debug mode shows detailed logs for troubleshooting",
-        "Batch mode auto-confirms all prompts (useful for systemd services)",
-        "Generate service file creates hftp.service in current directory with installation steps",
-        "When port is occupied, you can choose to force close the process or use alternative port",
-    ]
-
-    parser = ColoredArgumentParser(
-        description=CLIStyle.color(PORTAL_NAME, CLIStyle.COLORS["TITLE"])
-        + "\n"
-        + CLIStyle.color(f"Script path: {script_path}", CLIStyle.COLORS["CONTENT"]),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(script_name, examples, notes),
+        ("Upload multiple files", f"upload -H http://host:{DEFAULT_PORT} a.txt b.bin"),
+        ("Show debug logs", "--debug"),
+        ("Confirm all prompts automatically", "--batch"),
+        ("Generate a systemd service file", "--generate-service --port 8080"),
+        ("Open the server in a browser", "--port 8000 --preview"),
     )
-
+    notes = (
+        "Use a browser to view or upload files. Directory mode enables all features by default.",
+        "Single-file mode allows only downloads and optional file previews.",
+        "Disabling downloads also disables file previews.",
+        "Upload accepts files only, overwrites matching names and reports partial failures.",
+        "Server options cannot be combined with the upload command.",
+        "If the port is busy, you can stop the other process or choose another port.",
+        "Batch mode confirms all prompts automatically, including port conflicts.",
+        "Service generation writes hftp.service in the current directory and prints installation steps.",
+        f"Script path: {os.path.realpath(__file__)}",
+    )
+    parser = ColoredArgumentParser(
+        prog=script_name,
+        title="HFTP",
+        description="Serve a directory or a single file over HTTP, or upload files to a server.",
+        synopsis="[PORT] [options] | upload ...",
+        no_args=f"Serve the current directory on port {DEFAULT_PORT}.",
+        examples=examples,
+        notes=notes,
+    )
     parser.add_argument(
         "-p",
         "--port",
         type=int,
         default=None,
-        metavar=CLIStyle.color("PORT"),
-        help=CLIStyle.color(f"Specify server port (default: {DEFAULT_PORT})"),
+        metavar="PORT",
+        help=f"Specify server port (default: {DEFAULT_PORT})",
     )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
@@ -4563,32 +4560,28 @@ def create_parser() -> ColoredArgumentParser:
         "--root",
         dest="root",
         type=str,
-        metavar=CLIStyle.color("DIRECTORY"),
-        help=CLIStyle.color(
-            "Specify root directory to serve (default: current directory)"
-        ),
+        metavar="DIRECTORY",
+        help="Specify root directory to serve (default: current directory)",
     )
     source.add_argument(
         "-f",
         "--file",
-        metavar=CLIStyle.color("FILE"),
-        help=CLIStyle.color("Serve only this file in read-only mode"),
+        metavar="FILE",
+        help="Serve only this file in read-only mode",
     )
     parser.add_argument(
         "--debug",
         "--log",
         action="store_true",
-        help=CLIStyle.color("Enable debug logging"),
+        help="Enable debug logging",
     )
-    features = parser.add_argument_group(
-        CLIStyle.color("Server features", CLIStyle.COLORS["TITLE"])
-    )
+    features = parser.add_argument_group("Server features")
     for name in vars(ServerFeatures()):
         features.add_argument(
             "--" + name.replace("_", "-"),
             action=argparse.BooleanOptionalAction,
             default=None,
-            help=CLIStyle.color("Enable or disable " + name.replace("_", " ")),
+            help="Enable or disable " + name.replace("_", " "),
         )
     parser.add_argument(
         "-b",
@@ -4607,60 +4600,54 @@ def create_parser() -> ColoredArgumentParser:
         help="Generate systemd service file in current directory and exit",
     )
 
-    commands = parser.add_subparsers(
-        dest="command", title=CLIStyle.color("Commands", CLIStyle.COLORS["TITLE"])
-    )
+    commands = parser.add_subparsers(dest="command", title="Commands")
     upload = commands.add_parser(
         "upload",
-        help=CLIStyle.color("Upload local files to an HTTP server"),
-        description=CLIStyle.color(
-            "Upload files independently; existing remote files are overwritten",
-            CLIStyle.COLORS["TITLE"],
+        prog=f"{script_name} upload",
+        group="Client",
+        help="Upload local files to an HTTP server.",
+        description="Upload local files and overwrite matching files on the server.",
+        synopsis="-H URL [options] FILE [FILE ...]",
+        examples=(
+            ("Upload files", f"-H http://host:{DEFAULT_PORT} a.txt b.bin"),
+            (
+                "Upload into a remote directory",
+                f"--host http://host:{DEFAULT_PORT}/inbox/ a.txt",
+            ),
         ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(
-            script_name + " upload",
-            [
-                ("Upload files", "-H http://host:7888 a.txt b.bin"),
-                (
-                    "Upload into a remote directory",
-                    "--host http://host:7888/inbox/ a.txt",
-                ),
-            ],
-            [
-                "Directories are rejected; each file has its own PUT request",
-                "Any failed file makes the command exit with status 1; successful files are kept",
-                "Root names __pastebin and favicon.ico are reserved; use a destination directory for them",
-                "--timeout is the socket inactivity timeout in seconds",
-            ],
+        notes=(
+            "Directories are rejected. Each file uses a separate PUT request.",
+            "Any failed upload sets exit status 1. Successful uploads are kept.",
+            "The root names __pastebin and favicon.ico are reserved. Use a destination directory for them.",
+            "--timeout limits socket inactivity in seconds.",
         ),
     )
     upload.add_argument(
         "-H",
         "--host",
         required=True,
-        metavar=CLIStyle.color("URL"),
-        help=CLIStyle.color("Server URL, optionally with a destination directory"),
+        metavar="URL",
+        help="Server URL, optionally with a destination directory",
     )
     upload.add_argument(
         "paths",
         nargs="+",
-        metavar=CLIStyle.color("FILE"),
-        help=CLIStyle.color("Local files to upload"),
+        metavar="FILE",
+        help="Local files to upload",
     )
     upload.add_argument(
         "--timeout",
         type=float,
         default=30.0,
-        metavar=CLIStyle.color("SECONDS"),
-        help=CLIStyle.color("Socket inactivity timeout (default: 30)"),
+        metavar="SECONDS",
+        help="Socket inactivity timeout (default: %(default)g)",
     )
     upload.add_argument(
         "--debug",
         "--log",
         action="store_true",
         default=argparse.SUPPRESS,
-        help=CLIStyle.color("Enable debug logging"),
+        help="Enable debug logging",
     )
     return parser
 
@@ -4733,13 +4720,13 @@ def upload_file(host: str, filepath: str, timeout: float) -> Tuple[int, int]:
             except (BrokenPipeError, ConnectionResetError) as error:
                 # A rejected upload may have an HTTP response waiting on the socket.
                 send_error = error
-        response = connection.getresponse()
-        if response.status not in (200, 201, 204):
-            raise ValueError(f"HTTP {response.status}: {response.reason}")
-        if send_error is not None:
-            raise send_error
-        response.read(8192)
-        return response.status, info.st_size
+        with connection.getresponse() as response:
+            if response.status not in (200, 201, 204):
+                raise ValueError(f"HTTP {response.status}: {response.reason}")
+            if send_error is not None:
+                raise send_error
+            response.read(8192)
+            return response.status, info.st_size
     finally:
         connection.close()
 
@@ -4778,14 +4765,10 @@ def run_upload(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
             )
         except FileNotFoundError:
             failed += 1
-            print(
-                CLIStyle.color(
-                    f"FAILED {path}: File not found", CLIStyle.COLORS["ERROR"]
-                )
-            )
-        except Exception as error:
+            report_error(f"FAILED {path}: File not found")
+        except (OSError, ValueError, OverflowError, http.client.HTTPException) as error:
             failed += 1
-            print(CLIStyle.color(f"FAILED {path}: {error}", CLIStyle.COLORS["ERROR"]))
+            report_error(f"FAILED {path}: {error}")
             if DEBUG_MODE:
                 traceback.print_exc()
     succeeded = len(args.paths) - failed
@@ -4800,6 +4783,14 @@ def run_upload(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
 
 def main(argv: Optional[List[str]] = None) -> int:
     """Dispatch uploads before performing any server initialization."""
+    if sys.platform == "win32":
+        try:
+            from colorama import init as colorama_init
+        except ModuleNotFoundError:
+            pass
+        else:
+            colorama_init(autoreset=True)
+
     parser = create_parser()
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0].isdecimal():
@@ -4809,9 +4800,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     DEBUG_MODE = args.debug
     if args.command == "upload":
         server_options = (
-            args.port,
-            args.root,
-            args.file,
+            args.port is not None,
+            args.root is not None,
+            args.file is not None,
             args.batch,
             args.preview,
             args.generate_service,
@@ -4836,20 +4827,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         else os.path.realpath(args.root or os.getcwd())
     )
     if not os.path.isdir(root_dir):
-        print(
-            CLIStyle.color(
-                f"Error: Root directory '{root_dir}' does not exist or is not a directory",
-                CLIStyle.COLORS["ERROR"],
-            )
-        )
+        report_error(f"Error: Root directory '{root_dir}' does not exist or is not a directory")
         return 1
 
     BATCH_MODE = args.batch
-    signal.signal(signal.SIGINT, signal_handler)
-    signal.signal(signal.SIGTERM, signal_handler)
-
     if DEBUG_MODE:
-        print(CLIStyle.color("Debug mode enabled", CLIStyle.COLORS["WARNING"]))
+        print(CLIStyle.color("Debug mode enabled", CLIStyle.COLORS["WARNING"], sys.stderr), file=sys.stderr)
         debug("Starting server", port=args.port)
 
     if BATCH_MODE:
@@ -4859,54 +4842,62 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.generate_service:
         return handle_generate_service(args.port, root_dir, features, shared_file)
 
-    selected_port = ensure_available_port(args.port)
-    if selected_port is None:
-        return 1
-    args.port = selected_port
-
-    ips = get_all_ips()
-    global LOCAL_IPS
-    LOCAL_IPS = set(ips) | {"127.0.0.1", "::1"}
-    debug("Available IPs", ips=ips)
-
+    previous_int = signal.signal(signal.SIGINT, signal.default_int_handler)
+    previous_term = signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
-        display_server_info(ips, args.port, root_dir, features, shared_file)
-        atexit.register(
-            lambda: print(
-                CLIStyle.color("Server fully stopped", CLIStyle.COLORS["SUCCESS"])
-            )
-        )
+        if features.upload:
+            import_module("cgi")  # Check multipart support before handling port conflicts.
 
-        global SERVER_INSTANCE
-        SERVER_INSTANCE = ThreadedTCPServer(
-            ("0.0.0.0", args.port),
+        ips = get_all_ips()
+        global LOCAL_IPS
+        LOCAL_IPS = set(ips) | {"127.0.0.1", "::1"}
+        debug("Available IPs", ips=ips)
+
+        selected_port = ensure_available_port(args.port)
+        if selected_port is None:
+            return 1
+
+        with ThreadedTCPServer(
+            ("0.0.0.0", selected_port),
             EnhancedHTTPRequestHandler,
             root_dir,
             features=features,
             shared_file=shared_file,
-        )
+        ) as server:
+            display_server_info(ips, selected_port, root_dir, features, shared_file)
+            server_thread = threading.Thread(target=run_server, args=(server,), daemon=True)
+            server_thread.start()
+            try:
+                if args.preview:
+                    url = f"http://localhost:{selected_port}"
+                    print(CLIStyle.color(f"Opening browser at {url}", CLIStyle.COLORS["CONTENT"]))
+                    webbrowser.open(url)
 
-        server_thread = threading.Thread(
-            target=run_server, args=(SERVER_INSTANCE,), daemon=True
-        )
-        server_thread.start()
-
-        if args.preview:
-            url = f"http://localhost:{args.port}"
-            print(
-                CLIStyle.color(f"Opening browser at {url}", CLIStyle.COLORS["CONTENT"])
-            )
-            webbrowser.open(url)
-
-        while SERVER_INSTANCE.running and not EXIT_EVENT.is_set():
-            time.sleep(0.05)
-
-    except Exception as e:
-        debug("Server error", error=str(e))
-        print(CLIStyle.color(f"Error: {str(e)}", CLIStyle.COLORS["ERROR"]))
+                while server.running:
+                    server_thread.join(timeout=0.1)
+            finally:
+                server.shutdown()
+                server_thread.join(timeout=1)
+            if server.loop_error is not None:
+                raise server.loop_error
+    except KeyboardInterrupt:
+        print(CLIStyle.color("Server stopped", CLIStyle.COLORS["SUCCESS"]))
+    except ModuleNotFoundError as error:
+        package = "legacy-cgi" if error.name == "cgi" else error.name
+        report_error(f"Missing server dependency: {package}")
+        return 1
+    except EOFError:
+        report_error("Server startup cancelled: no input available")
+        return 1
+    except Exception as error:
+        report_error(f"Error: {error}")
         if DEBUG_MODE:
             traceback.print_exc()
-        emergency_exit()
+        return 1
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+    return 0
 
 
 if __name__ == "__main__":

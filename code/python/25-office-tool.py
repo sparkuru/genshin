@@ -12,13 +12,17 @@ Sub-commands:
 import argparse
 import colorsys
 import inspect
+import os
 import re
+import shutil
 import sys
+import textwrap
 import traceback
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TextIO
 from xml.etree import ElementTree
 
 try:
@@ -116,8 +120,14 @@ class CLIStyle:
     }
 
     @staticmethod
-    def color(text: str = "", color: int = COLORS["CONTENT"]) -> str:
+    def color(
+        text: str = "", color: int = COLORS["CONTENT"], *, stream: TextIO | None = None
+    ) -> str:
         """Apply terminal color to text."""
+        if stream is None:
+            stream = sys.stdout
+        if not stream.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return text
         color_table = {
             0: "{}",
             1: "\033[1;30m{}\033[0m",
@@ -137,54 +147,142 @@ class CLIStyle:
     ) -> None:
         """Write a styled line to stdout or stderr."""
         stream = sys.stderr if error else sys.stdout
-        stream.write(f"{CLIStyle.color(text, color)}\n")
+        stream.write(f"{CLIStyle.color(text, color, stream=stream)}\n")
 
 
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Argument parser with colored help output."""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        """Format option names with semantic terminal colors."""
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest)(1)
-            return metavar
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
 
-        parts = []
-        if action.nargs == 0:
-            parts.extend(
-                CLIStyle.color(option, CLIStyle.COLORS["SUB_TITLE"])
-                for option in action.option_strings
-            )
-            return ", ".join(parts)
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
 
-        args_string = self._format_args(action, action.dest.upper())
-        for option_string in action.option_strings:
-            parts.append(
-                CLIStyle.color(
-                    f"{option_string} {args_string}",
-                    CLIStyle.COLORS["SUB_TITLE"],
-                )
-            )
-        return ", ".join(parts)
-
-    def format_help(self) -> str:
-        """Return help text with colored descriptions and sections."""
-        formatter = self._get_formatter()
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
-            )
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-        formatter.add_text(
-            CLIStyle.color("\nOptional Arguments:", CLIStyle.COLORS["TITLE"])
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
         )
-        for action_group in self._action_groups:
-            formatter.start_section(action_group.title)
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
-        if self.epilog:
-            formatter.add_text(self.epilog)
-        return formatter.format_help()
+
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
+
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
+
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 @dataclass(frozen=True)
@@ -249,23 +347,6 @@ def debug(*args: Any, **kwargs: Any) -> None:
     CLIStyle.write(f"{prefix} {message}", CLIStyle.COLORS["INFO"], error=True)
     if kwargs:
         CLIStyle.write(str(kwargs), CLIStyle.COLORS["INFO"], error=True)
-
-
-def create_example_text(
-    script_name: str,
-    examples: list[tuple[str, str]],
-    notes: list[str] | None = None,
-) -> str:
-    """Create colored example and note text for argparse epilog blocks."""
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-    for desc, cmd in examples:
-        text += f"\n  {CLIStyle.color(f'# {desc}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += f"\n  {CLIStyle.color(f'{script_name} {cmd}', CLIStyle.COLORS['CONTENT'])}\n"
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
-    return text
 
 
 def ensure_office_dependencies() -> None:
@@ -516,25 +597,22 @@ class WorksheetImageRenderer:
         row_offsets = cumulative_offsets(row_heights)
         col_offsets = cumulative_offsets(col_widths)
 
-        image = Image.new(
-            "RGB",
-            (max(1, col_offsets[-1]), max(1, row_offsets[-1])),
-            self.options.background,
-        )
-        draw = ImageDraw.Draw(image)
-        self.draw_cells(
-            draw,
-            worksheet,
-            row_heights,
-            col_widths,
-            row_offsets,
-            col_offsets,
-            merged_lookup,
-            row_bands,
-            max_row,
-            max_col,
-        )
-        image.save(output_path)
+        size = (max(1, col_offsets[-1]), max(1, row_offsets[-1]))
+        with closing(Image.new("RGB", size, self.options.background)) as image:
+            draw = ImageDraw.Draw(image)
+            self.draw_cells(
+                draw,
+                worksheet,
+                row_heights,
+                col_widths,
+                row_offsets,
+                col_offsets,
+                merged_lookup,
+                row_bands,
+                max_row,
+                max_col,
+            )
+            image.save(output_path)
 
     def scale_pixels(self, pixels: int) -> int:
         """Scale a logical pixel measurement for the output image."""
@@ -797,16 +875,16 @@ class WorksheetImageRenderer:
         merged_lookup: dict[tuple[int, int], tuple[int, int, int, int]],
     ) -> None:
         """Increase row heights when wrapped text needs more room."""
-        probe = Image.new("RGB", (1, 1), self.options.background)
-        draw = ImageDraw.Draw(probe)
+        with closing(Image.new("RGB", (1, 1), self.options.background)) as probe:
+            draw = ImageDraw.Draw(probe)
 
-        for row in worksheet.iter_rows():
-            for cell in row:
-                if MergedCell is not None and isinstance(cell, MergedCell):
-                    continue
-                self.expand_cell_row_if_needed(
-                    cell, draw, row_heights, col_widths, merged_lookup
-                )
+            for row in worksheet.iter_rows():
+                for cell in row:
+                    if MergedCell is not None and isinstance(cell, MergedCell):
+                        continue
+                    self.expand_cell_row_if_needed(
+                        cell, draw, row_heights, col_widths, merged_lookup
+                    )
 
     def expand_cell_row_if_needed(
         self,
@@ -1039,7 +1117,13 @@ class ExcelImageConverter:
     def convert(self, request: ImageConversionRequest) -> ImageConversionResult:
         """Export worksheet images from one workbook."""
         ensure_office_dependencies()
-        workbook = load_workbook(request.input_path, data_only=True)
+        with closing(load_workbook(request.input_path, data_only=True)) as workbook:
+            return self._export(workbook, request)
+
+    def _export(
+        self, workbook: Any, request: ImageConversionRequest
+    ) -> ImageConversionResult:
+        worksheets = self.select_worksheets(workbook, request.selected_sheets)
         request.output_dir.mkdir(parents=True, exist_ok=True)
         options = ImageRenderOptions(
             scale=request.scale,
@@ -1052,7 +1136,6 @@ class ExcelImageConverter:
             theme_colors=parse_theme_colors(workbook.loaded_theme),
         )
         renderer = WorksheetImageRenderer(options)
-        worksheets = self.select_worksheets(workbook, request.selected_sheets)
         output_paths = []
 
         for index, worksheet in enumerate(worksheets, start=1):
@@ -1135,25 +1218,23 @@ def add_common_image_arguments(parser: argparse.ArgumentParser) -> None:
     """Add shared image conversion arguments to a sub-command parser."""
     parser.add_argument(
         "input",
-        metavar=CLIStyle.color("INPUT", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color("Input Office document path.", CLIStyle.COLORS["CONTENT"]),
+        metavar="INPUT",
+        help="Input Office document path.",
     )
     parser.add_argument(
         "-o",
         "--output-dir",
         default="office_images",
-        metavar=CLIStyle.color("DIR", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color(
-            "Directory for exported image files.", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="DIR",
+        help="Output directory (default: %(default)s).",
     )
     parser.add_argument(
         "--scale",
         type=int,
         default=2,
         choices=[1, 2, 3],
-        metavar=CLIStyle.color("N", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color("Output image scale.", CLIStyle.COLORS["CONTENT"]),
+        metavar="N",
+        help="Image scale: %(choices)s (default: %(default)s).",
     )
 
 
@@ -1163,30 +1244,21 @@ def add_excel_image_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--sheet",
         action="append",
-        metavar=CLIStyle.color("NAME", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color(
-            "Worksheet name to export. Repeat to export multiple sheets.",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        metavar="NAME",
+        help="Worksheet name to export. Repeat to export multiple sheets.",
     )
     theme_group = parser.add_mutually_exclusive_group()
     theme_group.add_argument(
         "--theme-bands",
         dest="theme_bands",
         action="store_true",
-        help=CLIStyle.color(
-            "Enable optional first-column themed visual grouping.",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Enable optional first-column themed visual grouping.",
     )
     theme_group.add_argument(
         "--no-theme-bands",
         dest="theme_bands",
         action="store_false",
-        help=CLIStyle.color(
-            "Keep only native worksheet merges and fills.",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Disable themed grouping (default).",
     )
     parser.set_defaults(theme_bands=False)
     fill_group = parser.add_mutually_exclusive_group()
@@ -1194,112 +1266,28 @@ def add_excel_image_arguments(parser: argparse.ArgumentParser) -> None:
         "--preserve-fills",
         dest="preserve_fills",
         action="store_true",
-        help=CLIStyle.color(
-            "Preserve source worksheet cell fills.", CLIStyle.COLORS["CONTENT"]
-        ),
+        help="Preserve source worksheet cell fills.",
     )
     fill_group.add_argument(
         "--clean-fills",
         dest="preserve_fills",
         action="store_false",
-        help=CLIStyle.color(
-            "Use a neutral body background for a cleaner image.",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Use a neutral body background (default).",
     )
     parser.set_defaults(preserve_fills=False)
     parser.add_argument(
         "--theme-header",
         default=DEFAULT_THEME_HEADER_TEXT,
-        metavar=CLIStyle.color("TEXT", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color(
-            "First-column header text that starts themed grouping.",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        metavar="TEXT",
+        help="First-column header for themed grouping (default: %(default)s).",
     )
 
 
-def build_main_epilog(script_name: str) -> str:
-    """Build top-level examples and notes."""
-    return create_example_text(
-        script_name,
-        [
-            (
-                "Export all Excel worksheets as PNG files",
-                "excel convert-to-img workbook.xlsx -o sheet_images",
-            ),
-            (
-                "Export one worksheet at a higher scale",
-                "excel convert-to-img workbook.xlsx --sheet Summary --scale 3",
-            ),
-            ("Show reserved Word namespace", "word placeholder"),
-            ("Show reserved Slides namespace", "slides placeholder"),
-        ],
-        [
-            "Office namespaces use: namespace function --args.",
-            "Word and slides commands are currently placeholders.",
-        ],
-    )
-
-
-def build_namespace_epilog(script_name: str, namespace: str) -> str:
-    """Build examples for an Office namespace parser."""
-    return create_example_text(
-        script_name,
-        [
-            (f"Show {namespace} placeholder", f"{namespace} placeholder"),
-        ],
-        [
-            f"{namespace} commands are reserved for future Office functions.",
-        ],
-    )
-
-
-def build_excel_epilog(script_name: str) -> str:
-    """Build examples for the Excel namespace parser."""
-    return create_example_text(
-        script_name,
-        [
-            (
-                "Export all worksheets",
-                "excel convert-to-img workbook.xlsx -o sheet_images",
-            ),
-            (
-                "Export selected worksheets",
-                "excel convert-to-img workbook.xlsx --sheet Summary --sheet Data",
-            ),
-        ],
-        [
-            "The converter uses openpyxl cell data and styles, not a native Excel renderer.",
-        ],
-    )
-
-
-def build_excel_convert_epilog(script_name: str) -> str:
-    """Build examples for the Excel image conversion parser."""
-    return create_example_text(
-        script_name,
-        [
-            ("Export all worksheets", "excel convert-to-img workbook.xlsx"),
-            (
-                "Export selected worksheets",
-                "excel convert-to-img workbook.xlsx -o images --sheet Summary",
-            ),
-            (
-                "Enable optional visual grouping",
-                "excel convert-to-img workbook.xlsx --theme-bands",
-            ),
-            (
-                "Preserve source cell fills",
-                "excel convert-to-img workbook.xlsx --preserve-fills",
-            ),
-        ],
-        [
-            "Output files are PNG images named from worksheet titles.",
-            "Use --scale 1, 2, or 3 to control output resolution.",
-            "Body fills are normalized by default; use --preserve-fills to keep them.",
-        ],
-    )
+EXCEL_NOTES = (
+    "Rendering uses openpyxl cell data and styles with Pillow. Layout may differ from Excel.",
+    "PNG names include the sheet number and title. Matching output files are overwritten.",
+)
+RESERVED_NOTE = "Word and Slides commands are placeholders. They exit with status 2 without exporting images."
 
 
 def add_placeholder_parser(
@@ -1308,12 +1296,12 @@ def add_placeholder_parser(
     """Add a placeholder function parser to a namespace."""
     parser = subparsers.add_parser(
         "placeholder",
-        help=CLIStyle.color(
-            "Reserved placeholder function.", CLIStyle.COLORS["CONTENT"]
-        ),
-        description="Reserved Office function placeholder.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=build_namespace_epilog(Path(sys.argv[0]).name, namespace),
+        group="Reserved",
+        help="Show the placeholder notice",
+        description=f"Report that the {namespace.title()} placeholder has no implementation.",
+        synopsis="",
+        examples=(("Show the reserved function notice", ""),),
+        notes=("This command exits with status 2 and creates no files.",),
     )
     parser.set_defaults(
         handler=run_placeholder, namespace=namespace, function="placeholder"
@@ -1326,12 +1314,12 @@ def add_convert_placeholder_parser(
     """Add a future convert-to-img parser for a placeholder namespace."""
     parser = subparsers.add_parser(
         "convert-to-img",
-        help=CLIStyle.color(
-            "Reserved image conversion function.", CLIStyle.COLORS["CONTENT"]
-        ),
-        description="Reserved image conversion command.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=build_namespace_epilog(Path(sys.argv[0]).name, namespace),
+        group="Reserved",
+        help="Image conversion placeholder",
+        description=f"Show the reserved {namespace.title()} image conversion interface.",
+        synopsis="[options] INPUT",
+        examples=(("Inspect the placeholder options", "--help"),),
+        notes=(RESERVED_NOTE,),
     )
     add_common_image_arguments(parser)
     parser.set_defaults(
@@ -1353,17 +1341,21 @@ def add_reserved_namespace(
     """Add a reserved Office namespace with placeholder functions."""
     parser = subparsers.add_parser(
         namespace,
-        help=CLIStyle.color(
-            f"{namespace} tools namespace.", CLIStyle.COLORS["CONTENT"]
+        group="Reserved",
+        help=f"{namespace.title()} tools (placeholder only)",
+        description=f"Inspect reserved {namespace.title()} commands.",
+        synopsis="FUNCTION ...",
+        examples=(
+            ("Show the placeholder notice", "placeholder"),
+            ("Inspect the reserved converter", "convert-to-img --help"),
         ),
-        description=f"{namespace} Office tools.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=build_namespace_epilog(Path(sys.argv[0]).name, namespace),
+        notes=(RESERVED_NOTE,),
     )
     function_parsers = parser.add_subparsers(
         dest="function",
-        metavar=CLIStyle.color("function", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color("Function to run.", CLIStyle.COLORS["CONTENT"]),
+        prog=parser.prog,
+        metavar="function",
+        help="Function to run.",
     )
     add_placeholder_parser(function_parsers, namespace)
     add_convert_placeholder_parser(function_parsers, namespace)
@@ -1374,28 +1366,44 @@ def add_reserved_namespace(
 
 def add_excel_namespace(subparsers: argparse._SubParsersAction) -> None:
     """Add the Excel namespace and functions."""
-    script_name = Path(sys.argv[0]).name
     parser = subparsers.add_parser(
         "excel",
-        help=CLIStyle.color("Excel tools namespace.", CLIStyle.COLORS["CONTENT"]),
-        description="Excel Office tools.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=build_excel_epilog(script_name),
+        group="Image export",
+        help="Export Excel worksheets as PNG images",
+        description="Export all worksheets or select sheets by name.",
+        synopsis="FUNCTION ...",
+        examples=(
+            ("Export all sheets", "convert-to-img workbook.xlsx -o images"),
+            ("Select two sheets", "cti workbook.xlsx --sheet Summary --sheet Data"),
+        ),
+        notes=EXCEL_NOTES
+        + (
+            "Without a function, Excel shows a placeholder notice and exits with status 2.",
+        ),
     )
     function_parsers = parser.add_subparsers(
         dest="function",
-        metavar=CLIStyle.color("function", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color("Function to run.", CLIStyle.COLORS["CONTENT"]),
+        prog=parser.prog,
+        metavar="function",
+        help="Function to run.",
     )
     convert_parser = function_parsers.add_parser(
         "convert-to-img",
         aliases=["cti"],
-        help=CLIStyle.color(
-            "Export worksheets as PNG files.", CLIStyle.COLORS["CONTENT"]
+        group="Image export",
+        help="Export worksheets as PNG files",
+        description="Save one PNG per worksheet in an Excel workbook.",
+        synopsis="[options] INPUT",
+        examples=(
+            ("Export all sheets", "workbook.xlsx"),
+            (
+                "Export one sheet at a higher scale",
+                "workbook.xlsx --sheet Summary --scale 3",
+            ),
+            ("Group rows by theme", "workbook.xlsx --theme-bands"),
+            ("Keep source fills", "workbook.xlsx --preserve-fills"),
         ),
-        description="Export Excel worksheets as PNG images.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=build_excel_convert_epilog(script_name),
+        notes=EXCEL_NOTES,
     )
     add_excel_image_arguments(convert_parser)
     convert_parser.set_defaults(
@@ -1409,21 +1417,29 @@ def add_excel_namespace(subparsers: argparse._SubParsersAction) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level CLI parser."""
-    script_name = Path(sys.argv[0]).name
     parser = ColoredArgumentParser(
-        description="Office document helper toolkit.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=build_main_epilog(script_name),
+        prog=Path(sys.argv[0]).name,
+        title="Office toolkit",
+        description="Export Excel worksheets and inspect Office commands.",
+        synopsis="[--log] NAMESPACE FUNCTION ...",
+        no_args="Show this help and exit with status 2.",
+        examples=(
+            ("Export all worksheets", "excel convert-to-img workbook.xlsx -o images"),
+            (
+                "Export one worksheet at a higher scale",
+                "excel cti workbook.xlsx --sheet Summary --scale 3",
+            ),
+            ("Inspect the Word placeholder", "word --help"),
+            ("Inspect the Slides placeholder", "slides --help"),
+        ),
+        notes=(RESERVED_NOTE, EXCEL_NOTES[1]),
     )
-    parser.add_argument(
-        "--log",
-        action="store_true",
-        help=CLIStyle.color("Enable debug output.", CLIStyle.COLORS["CONTENT"]),
-    )
+    parser.add_argument("--log", action="store_true", help="Enable debug output.")
     namespace_parsers = parser.add_subparsers(
         dest="namespace",
-        metavar=CLIStyle.color("namespace", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color("Office namespace to use.", CLIStyle.COLORS["CONTENT"]),
+        prog=parser.prog,
+        metavar="namespace",
+        help="Office namespace to use.",
     )
     add_reserved_namespace(namespace_parsers, "word")
     add_excel_namespace(namespace_parsers)

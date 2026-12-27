@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# pip install colorama argparse
+# Optional on Windows: pip install colorama
 
 import argparse
 import ctypes
@@ -7,15 +7,12 @@ import inspect
 import os
 import re
 import shutil
+import stat
 import sys
+import textwrap
 import traceback
 from datetime import datetime
-from typing import Any
-
-from colorama import Fore, Style, init as colorama_init
-
-if sys.platform == "win32":
-    colorama_init(autoreset=True)
+from typing import Any, TextIO
 
 if sys.platform != "win32":
     import grp
@@ -85,8 +82,14 @@ class CLIStyle:
     }
 
     @staticmethod
-    def color(text: str = "", color: int = COLORS["CONTENT"]) -> str:
+    def color(
+        text: str = "", color: int = COLORS["CONTENT"], *, stream: TextIO | None = None
+    ) -> str:
         """Unified color processing function."""
+        if stream is None:
+            stream = sys.stdout
+        if not stream.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return str(text)
         color_table = {
             0: "{}",
             1: "\033[1;30m{}\033[0m",
@@ -102,53 +105,138 @@ class CLIStyle:
 
 
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Argument parser with colored help output."""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        """Format argument invocation with CLI colors."""
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest)(1)
-            return CLIStyle.color(metavar, CLIStyle.COLORS["SUB_TITLE"])
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
 
-        parts: list[str] = []
-        if action.nargs == 0:
-            parts.extend(
-                CLIStyle.color(option, CLIStyle.COLORS["SUB_TITLE"])
-                for option in action.option_strings
-            )
-        else:
-            args_string = self._format_args(action, action.dest.upper())
-            for option in action.option_strings:
-                parts.append(
-                    CLIStyle.color(
-                        f"{option} {args_string}",
-                        CLIStyle.COLORS["SUB_TITLE"],
-                    )
-                )
-        return ", ".join(parts)
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
 
-    def format_help(self) -> str:
-        """Render colored help text."""
-        formatter = self._get_formatter()
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
-            )
-
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-        formatter.add_text(
-            CLIStyle.color("\nOptional Arguments:", CLIStyle.COLORS["TITLE"])
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
         )
 
-        for action_group in self._action_groups:
-            formatter.start_section(action_group.title)
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
 
-        if self.epilog:
-            formatter.add_text(self.epilog)
+        lines = [paint(self.title, 1)]
 
-        return formatter.format_help()
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
+
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
+
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 def write_output(text: str = "") -> None:
@@ -158,12 +246,12 @@ def write_output(text: str = "") -> None:
 
 def write_error(message: str) -> None:
     """Write an error line with standard styling."""
-    write_output(CLIStyle.color(message, CLIStyle.COLORS["ERROR"]))
+    print(CLIStyle.color(message, CLIStyle.COLORS["ERROR"], stream=sys.stderr), file=sys.stderr)
 
 
 def write_warning(message: str) -> None:
     """Write a warning line with standard styling."""
-    write_output(CLIStyle.color(message, CLIStyle.COLORS["WARNING"]))
+    print(CLIStyle.color(message, CLIStyle.COLORS["WARNING"], stream=sys.stderr), file=sys.stderr)
 
 
 def debug(*args: Any, file: str | None = None, append: bool = True, **kwargs: Any) -> None:
@@ -208,30 +296,9 @@ def debug(*args: Any, file: str | None = None, append: bool = True, **kwargs: An
             file_handle.write(clean_output)
         return
 
-    print(output, end="")
-
-
-def create_example_text(
-    script_name: str,
-    examples: list[tuple[str, str]],
-    notes: list[str] | None = None,
-) -> str:
-    """Create the formatted examples section for help output."""
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-    for description, command in examples:
-        text += (
-            f"\n  {CLIStyle.color(f'# {description}', CLIStyle.COLORS['EXAMPLE'])}"
-        )
-        text += (
-            f"\n  {CLIStyle.color(f'{script_name} {command}'.rstrip(), CLIStyle.COLORS['CONTENT'])}\n"
-        )
-
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
-
-    return text
+    if not sys.stderr.isatty():
+        output = re.sub(r"\033\[\d+;\d+m|\033\[0m", "", output)
+    print(output, end="", file=sys.stderr)
 
 
 def human_readable_size(
@@ -470,30 +537,30 @@ class DirectoryLister:
     def _emit_error(self, message: str) -> None:
         """Emit an error according to the current output mode."""
         if self.plain_output:
-            write_output(message)
-            return
-        write_error(message)
+            print(message, file=sys.stderr)
+        else:
+            write_error(message)
 
     def _sort_key(self, entry: Any) -> tuple[Any, ...]:
         """Build a stable directory-first sort key."""
         is_file = not entry.is_dir()
-        stat_info = entry.stat()
         name_key = natural_sort_key(entry.name)
 
         if self.sort_by == "size":
-            return (is_file, -stat_info.st_size, name_key)
+            return (is_file, -entry.stat().st_size, name_key)
         if self.sort_by == "time":
-            return (is_file, -stat_info.st_mtime, name_key)
+            return (is_file, -entry.stat().st_mtime, name_key)
         return (is_file, name_key)
 
-    def get_entries(self) -> list[Any]:
-        """Get entries for either a directory target or a single file target."""
+    def get_entries(self) -> list[Any] | None:
+        """Return entries, or None if the target could not be read."""
         try:
-            if os.path.isfile(self.path):
+            mode = os.stat(self.path).st_mode
+            if stat.S_ISREG(mode):
                 self.single_target = True
                 return [PathEntryAdapter(self.path)]
 
-            if not os.path.isdir(self.path):
+            if not stat.S_ISDIR(mode):
                 raise NotADirectoryError(self.path)
 
             with os.scandir(self.path) as scanner:
@@ -501,18 +568,15 @@ class DirectoryLister:
             return sorted(entries, key=self._sort_key)
         except FileNotFoundError:
             self._emit_error(f"Error: Path '{self.path}' does not exist")
-            return []
         except PermissionError:
             self._emit_error(f"Error: No permission to access '{self.path}'")
-            return []
         except NotADirectoryError:
             self._emit_error(
                 f"Error: Path '{self.path}' is not a directory or regular file"
             )
-            return []
-        except Exception as error:
+        except OSError as error:
             self._emit_error(f"Error: {str(error)}")
-            return []
+        return None
 
     def process_entry(self, entry: Any) -> bool:
         """Update statistics and decide whether the entry should be displayed."""
@@ -590,7 +654,7 @@ class DirectoryLister:
     def list_target(self) -> int:
         """List directory or file content and print statistics."""
         entries = self.get_entries()
-        if not entries:
+        if entries is None:
             return 1
 
         if self.detail_level == 0:
@@ -609,119 +673,87 @@ class DirectoryLister:
         return 0
 
 
-def build_examples(script_name: str) -> str:
-    """Build help examples and notes."""
-    examples = [
-        ("List current directory", ""),
-        ("List all files including hidden", "-a"),
-        ("List a specific directory", "/path/to/dir"),
-        ("List a specific file", "/path/to/file"),
-        ("Sort entries by size", "-s size"),
-        ("Sort entries by modification time", "-s time"),
-        ("Use simple display mode", "-l 0"),
-        ("Show owner and group on Unix-like systems", "-o"),
-        ("Disable colors", "-p"),
-        ("Enable debug logging", "--log"),
-    ]
-    notes = [
-        "PATH accepts either a directory or a file.",
-        "Directories always appear before regular files.",
-        "The -a/--all option shows hidden files in directory listings.",
-        "A hidden file passed as PATH is still shown explicitly.",
-        "The -l/--level option supports 0 for simple and 1 for detailed output.",
-    ]
-    return create_example_text(script_name, examples, notes)
-
-
 def build_parser() -> ColoredArgumentParser:
     """Build the CLI argument parser."""
     script_name = os.path.basename(sys.argv[0])
     parser = ColoredArgumentParser(
         prog=script_name,
-        description="ls-alh - Enhanced directory listing with colors and statistics",
-        epilog=build_examples(script_name),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        title=f"ls-alh {VERSION}",
+        description="List files and directories with sizes and statistics.",
+        synopsis="[options] [PATH]",
+        no_args="List the current directory by name in detailed mode, excluding hidden entries.",
+        examples=(
+            ("List the current directory", ""),
+            ("Include hidden entries", "-a"),
+            ("Inspect a single file", "12-ls-alh.py"),
+            ("List the largest files first", "-s size ."),
+            ("Show recent entries first in simple mode", "-s time -l 0"),
+            ("Show owners and groups on Unix", "-o"),
+            ("Disable colors", "-p"),
+            ("Enable debug logging", "--log"),
+        ),
+        notes=(
+            "Directories appear before files.",
+            "An explicitly named hidden file is shown even without --all.",
+        ),
     )
 
     parser.add_argument(
         "path",
         nargs="?",
         default=None,
-        metavar=CLIStyle.color("PATH", CLIStyle.COLORS["SUB_TITLE"]),
-        help=CLIStyle.color(
-            "File or directory to list (default: current directory)",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        metavar="PATH",
+        help="File or directory to list (default: current directory)",
     )
-    parser.add_argument(
+    display = parser.add_argument_group("Listing")
+    display.add_argument(
         "-a",
         "--all",
         action="store_true",
-        help=CLIStyle.color(
-            "Show all files including hidden files",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Include hidden entries.",
     )
-    parser.add_argument(
+    display.add_argument(
         "-s",
         "--sort",
         choices=["name", "size", "time"],
         default=DEFAULT_SORT,
-        metavar=CLIStyle.color("SORT", CLIStyle.COLORS["SUB_TITLE"]),
-        help=CLIStyle.color(
-            "Sort by name, size, or time (default: name)",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        metavar="SORT",
+        help="Sort by name, size or time (default: %(default)s).",
     )
-    parser.add_argument(
+    display.add_argument(
         "-l",
         "--level",
         type=int,
         choices=[0, 1],
         default=DEFAULT_DETAIL_LEVEL,
-        metavar=CLIStyle.color("LEVEL", CLIStyle.COLORS["SUB_TITLE"]),
-        help=CLIStyle.color(
-            "Detail level (0=simple, 1=detailed)",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        metavar="LEVEL",
+        help="Use 0 for simple or 1 for detailed output (default: %(default)s).",
     )
-    parser.add_argument(
+    display.add_argument(
         "-o",
         "--owner",
         action="store_true",
-        help=CLIStyle.color(
-            "Show owner and group information (Unix/Linux only)",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Show owner and group information (Unix/Linux only)",
     )
-    parser.add_argument(
+    display.add_argument(
         "-p",
         "--plain",
         action="store_true",
-        help=CLIStyle.color(
-            "Plain output without colors",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Plain output without colors",
     )
     parser.add_argument(
         "--log",
         "--debug",
         dest="log",
         action="store_true",
-        help=CLIStyle.color(
-            "Enable debug mode",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Enable debug mode",
     )
     parser.add_argument(
         "-v",
         "--version",
         action="version",
         version=f"%(prog)s {VERSION}",
-        help=CLIStyle.color(
-            "Show program version",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Show program version",
     )
     return parser
 
@@ -758,6 +790,14 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        try:
+            from colorama import init as colorama_init
+        except ImportError:
+            pass
+        else:
+            colorama_init(autoreset=True)
+
     try:
         sys.exit(main())
     except FileNotFoundError as error:

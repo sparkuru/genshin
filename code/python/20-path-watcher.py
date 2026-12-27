@@ -1,26 +1,27 @@
 # -*- coding: utf-8 -*-
 # pip install watchdog rich psutil
 
-import os
-import sys
-import time
+from __future__ import annotations
+
 import argparse
-from typing import Optional, List, Dict
+import os
+import shutil
+import sys
+import textwrap
+import time
+from typing import Any, Dict, Optional, TextIO
 
-if sys.platform == "win32":
-    from colorama import init as colorama_init
-    colorama_init(autoreset=True)
-
+DEPENDENCY_ERROR: Optional[str] = None
 try:
-    from watchdog.observers import Observer
     from watchdog.events import FileSystemEventHandler
+    from watchdog.observers import Observer
     from rich.console import Console
     from rich.text import Text
     import psutil
-except ImportError as e:
-    print(f"Missing required packages: {e}")
-    print("Please install with: pip install watchdog rich psutil")
-    sys.exit(1)
+except ImportError as error:
+    # Keep help and argument validation available without the monitoring stack.
+    DEPENDENCY_ERROR = str(error)
+    FileSystemEventHandler = object
 
 DEBUG_MODE = False
 
@@ -236,23 +237,7 @@ def clean_path(path: str) -> str:
     return os.path.basename(path)
 
 
-def color(text: str, color_code: int = 0) -> str:
-    """Add color to debug info"""
-    color_table = {
-        0: "{}",  # No color
-        1: "\033[1;30m{}\033[0m",  # Black bold
-        2: "\033[1;31m{}\033[0m",  # Red bold
-        3: "\033[1;32m{}\033[0m",  # Green bold
-        4: "\033[1;33m{}\033[0m",  # Yellow bold
-        5: "\033[1;34m{}\033[0m",  # Blue bold
-        6: "\033[1;35m{}\033[0m",  # Purple bold
-        7: "\033[1;36m{}\033[0m",  # Cyan bold
-        8: "\033[1;37m{}\033[0m",  # White bold
-    }
-    return color_table[color_code].format(text)
-
-
-def debug(*args, file: Optional[str] = None, append: bool = True, **kwargs) -> None:
+def debug(*args: Any, file: Optional[str] = None, append: bool = True, **kwargs: Any) -> None:
     """
     Print the arguments with their file and line number
     ```python
@@ -286,10 +271,10 @@ def debug(*args, file: Optional[str] = None, append: bool = True, **kwargs) -> N
         try:
             with open(file, mode, encoding="utf-8") as f:
                 f.write(message + "\n")
-        except Exception as e:
-            print(f"Debug file write error: {e}")
+        except OSError as e:
+            print(f"Debug file write error: {e}", file=sys.stderr)
     else:
-        print(color(message, 4))  # Yellow for debug
+        print(message, file=sys.stderr)
 
 
 # CLI Style class
@@ -308,6 +293,8 @@ class CLIStyle:
     @staticmethod
     def color(text: str = "", color: int = COLORS["CONTENT"]) -> str:
         """Unified color processing function"""
+        if not sys.stdout.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return str(text)
         color_table = {
             0: "{}",  # No color
             1: "\033[1;30m{}\033[0m",  # Black bold
@@ -322,55 +309,126 @@ class CLIStyle:
         return color_table[color].format(text)
 
 
-# Custom argument parser for consistent CLI style
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Unified command line argument parser"""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def _format_action_invocation(self, action):
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest)(1)
-            return metavar
-        else:
-            parts = []
-            if action.nargs == 0:
-                parts.extend(
-                    map(
-                        lambda x: CLIStyle.color(x, CLIStyle.COLORS["SUB_TITLE"]),
-                        action.option_strings,
-                    )
-                )
-            else:
-                default = action.dest.upper()
-                args_string = self._format_args(action, default)
-                for option_string in action.option_strings:
-                    parts.append(
-                        CLIStyle.color(
-                            f"{option_string} {args_string}",
-                            CLIStyle.COLORS["SUB_TITLE"],
-                        )
-                    )
-            return ", ".join(parts)
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.examples = examples
+        self.notes = notes
 
-    def format_help(self):
-        formatter = self._get_formatter()
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
 
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
+        )
+
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
             )
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
 
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
 
-        formatter.add_text(CLIStyle.color("\nOptions:", CLIStyle.COLORS["TITLE"]))
-        for action_group in self._action_groups:
-            formatter.start_section(action_group.title)
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
 
-        if self.epilog:
-            formatter.add_text(self.epilog)
+        sections = {"Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
 
-        return formatter.format_help()
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 class PathEventHandler(FileSystemEventHandler):
@@ -527,7 +585,7 @@ class PathEventHandler(FileSystemEventHandler):
 class PathWatcher:
     """Main path watcher class"""
 
-    def __init__(self, watch_path: str, recursive: bool = False, verbose: bool = False):
+    def __init__(self, watch_path: str, recursive: bool = False, verbose: bool = False) -> None:
         self.watch_path = os.path.abspath(watch_path)
         self.recursive = recursive
         self.verbose = verbose
@@ -538,64 +596,60 @@ class PathWatcher:
     def validate_path(self) -> bool:
         """Validate the watch path exists"""
         if not os.path.exists(self.watch_path):
-            print(
-                CLIStyle.color(
-                    f"Error: Path does not exist: {self.watch_path}",
-                    CLIStyle.COLORS["ERROR"],
-                )
-            )
+            print(f"Error: Path does not exist: {self.watch_path}", file=sys.stderr)
             return False
         return True
 
     def _show_inotify_limit_help(self) -> None:
         """Display helpful information when inotify limit is reached"""
-        self.console.print()
-        self.console.print("🚨 File System Monitoring Error", style="bold red")
-        self.console.print("=" * 50, style="red")
+        console = Console(stderr=True)
+        console.print()
+        console.print("🚨 File System Monitoring Error", style="bold red")
+        console.print("=" * 50, style="red")
 
-        self.console.print()
-        self.console.print("🔧 Inotify Instance Limit Reached", style="bold red")
-        self.console.print()
-        self.console.print(
+        console.print()
+        console.print("🔧 Inotify Instance Limit Reached", style="bold red")
+        console.print()
+        console.print(
             "This error occurs when monitoring too many directories recursively. "
             "Linux limits the number of inotify instances per user."
         )
 
-        self.console.print()
-        self.console.print("📍 TEMPORARY SOLUTION:", style="bold yellow")
-        self.console.print(
+        console.print()
+        console.print("📍 TEMPORARY SOLUTION:", style="bold yellow")
+        console.print(
             "   sudo sysctl -w fs.inotify.max_user_instances=1024", style="green"
         )
-        self.console.print("   (This change lasts until reboot)", style="yellow")
+        console.print("   (This change lasts until reboot)", style="yellow")
 
-        self.console.print()
-        self.console.print("📍 PERMANENT SOLUTION:", style="bold yellow")
-        self.console.print(
+        console.print()
+        console.print("📍 PERMANENT SOLUTION:", style="bold yellow")
+        console.print(
             "   echo 'fs.inotify.max_user_instances=1024' | sudo tee -a /etc/sysctl.conf",
             style="green",
         )
-        self.console.print(
+        console.print(
             "   sudo sysctl -p  # Apply changes immediately", style="green"
         )
-        self.console.print("   (This change persists after reboot)", style="yellow")
+        console.print("   (This change persists after reboot)", style="yellow")
 
-        self.console.print()
-        self.console.print("💡 ALTERNATIVE SOLUTIONS:", style="bold cyan")
-        self.console.print(
+        console.print()
+        console.print("💡 ALTERNATIVE SOLUTIONS:", style="bold cyan")
+        console.print(
             "   • Monitor specific subdirectories instead of the entire tree",
             style="white",
         )
-        self.console.print(
+        console.print(
             "   • Use non-recursive monitoring: remove the -r flag", style="white"
         )
-        self.console.print(
+        console.print(
             "   • Check current limits: sysctl fs.inotify.max_user_instances",
             style="white",
         )
 
         # Current status
-        self.console.print()
-        self.console.print("📊 CURRENT SYSTEM STATUS:", style="bold magenta")
+        console.print()
+        console.print("📊 CURRENT SYSTEM STATUS:", style="bold magenta")
         try:
             import subprocess
 
@@ -603,40 +657,48 @@ class PathWatcher:
                 ["sysctl", "fs.inotify.max_user_instances"],
                 capture_output=True,
                 text=True,
+                timeout=3,
             )
-            if result.returncode == 0:
+            if result.returncode == 0 and "=" in result.stdout:
                 current_limit = result.stdout.strip().split("=")[1]
-                self.console.print(f"   Current limit: {current_limit}", style="white")
+                console.print(f"   Current limit: {current_limit}", style="white")
             else:
-                self.console.print("   Unable to check current limit", style="red")
-        except Exception:
-            self.console.print("   Unable to check current limit", style="red")
+                console.print("   Unable to check current limit", style="red")
+        except (OSError, subprocess.TimeoutExpired):
+            console.print("   Unable to check current limit", style="red")
 
-        self.console.print()
+        console.print()
 
-    def start_watching(self) -> None:
-        """Start watching the path"""
+    def start_watching(self) -> bool:
+        """Watch until stopped, returning False on a handled startup failure."""
         if not self.validate_path():
-            return
+            return False
 
-        # Create event handler
         event_handler = PathEventHandler(
             self.console, self.watch_path, self.recursive, self.verbose
         )
-
-        # Schedule the observer
         try:
             self.observer.schedule(
                 event_handler, self.watch_path, recursive=self.recursive
             )
             self.observer.start()
-        except OSError as e:
-            if "inotify" in str(e).lower() and "instance limit" in str(e).lower():
+            self.is_watching = True
+            self._show_watch_info()
+            while self.is_watching:
+                time.sleep(0.1)
+        except KeyboardInterrupt:
+            pass
+        except OSError as error:
+            message = str(error).lower()
+            if "inotify" in message and "instance limit" in message:
                 self._show_inotify_limit_help()
-                return
-            else:
-                raise
+                return False
+            raise
+        finally:
+            self.stop_watching()
+        return True
 
+    def _show_watch_info(self) -> None:
         # Display watch information
         path_type = "directory" if os.path.isdir(self.watch_path) else "file"
 
@@ -653,120 +715,48 @@ class PathWatcher:
             f"Started watching: {self.watch_path}, recursive: {self.recursive}, verbose: {self.verbose}"
         )
 
-        try:
-            self.is_watching = True
-            while self.is_watching:
-                time.sleep(0.1)
-        except KeyboardInterrupt:
-            self.stop_watching()
-        except Exception as e:
-            error_msg = str(e).lower()
-            if "inotify" in error_msg and "instance limit" in error_msg:
-                self._show_inotify_limit_help()
-            else:
-                print(
-                    CLIStyle.color(
-                        f"Error during watching: {str(e)}", CLIStyle.COLORS["ERROR"]
-                    )
-                )
-                debug(f"Watch error: {str(e)}")
-            self.stop_watching()
-
     def stop_watching(self) -> None:
         """Stop watching the path"""
+        was_watching = self.is_watching
         self.is_watching = False
-        if self.observer:
-            self.observer.stop()
+        self.observer.stop()
+        if self.observer.ident is not None:
             self.observer.join()
 
-        print(CLIStyle.color("\nStopped watching path", CLIStyle.COLORS["WARNING"]))
-        debug("Stopped watching")
-
-
-def create_example_text(
-    script_name: str, examples: List[tuple], notes: Optional[List[str]] = None
-) -> str:
-    """Create unified example text"""
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-
-    for desc, cmd in examples:
-        text += f"\n  {CLIStyle.color(f'# {desc}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += (
-            f"\n  {CLIStyle.color(f'{script_name} {cmd}', CLIStyle.COLORS['CONTENT'])}"
-        )
-        text += "\n"
-
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
-
-    return text
+        if was_watching:
+            print(CLIStyle.color("\nStopped watching path", CLIStyle.COLORS["WARNING"]))
+            debug("Stopped watching")
 
 
 def main() -> int:
-    """Main program logic"""
-    script_name = os.path.basename(sys.argv[0])
-
-    # Define examples and notes
-    examples = [
-        ("Watch a single file", "/path/to/file.txt"),
-        ("Watch a directory", "/path/to/directory"),
-        ("Watch directory recursively", "-r /path/to/directory"),
-        ("Watch with verbose details", "-v /path/to/directory"),
-        ("Watch with debug logging", "--log -r /tmp"),
-        ("Full verbose monitoring", "-v -r --log /var/log"),
-    ]
-
-    notes = [
-        "Monitor file system events including creation, deletion, modification, and moves",
-        "Use -r for recursive monitoring of directories",
-        "Use -v for verbose mode (shows process info and file details)",
-        "Verbose mode automatically attempts to find related processes",
-        "Press Ctrl+C to stop watching",
-        "Use --log to enable debug logging for troubleshooting",
-    ]
-
+    """Parse the watch path and start monitoring."""
     parser = ColoredArgumentParser(
-        description=CLIStyle.color(
-            "Path Watcher - Monitor file system changes", CLIStyle.COLORS["TITLE"]
+        prog=os.path.basename(sys.argv[0]),
+        title="Path Watcher",
+        description="Monitor file creation, deletion, modification and moves.",
+        synopsis="[options] PATH",
+        no_args="Report a missing path and exit with status 2.",
+        examples=(
+            ("Watch a single file", "./report.txt"),
+            ("Watch a directory", "."),
+            ("Include subdirectories", "-r ./docs"),
+            ("Show file and process details", "-v ./docs"),
+            ("Enable debug logging", "--log -r /tmp"),
+            ("Combine verbose output and debug logs", "-v -r --log /var/log"),
         ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(script_name, examples, notes),
-    )
-
-    # Add command line arguments
-    parser.add_argument(
-        "path",
-        help=CLIStyle.color(
-            "Path to watch (file or directory)", CLIStyle.COLORS["CONTENT"]
-        ),
-    )
-
-    parser.add_argument(
-        "-r",
-        "--recursive",
-        action="store_true",
-        help=CLIStyle.color(
-            "Recursively watch directories", CLIStyle.COLORS["CONTENT"]
+        notes=(
+            "Verbose mode tries to identify processes related to each event.",
+            "Press Ctrl+C to stop watching.",
         ),
     )
-
+    parser.add_argument("path", help="File or directory to watch.")
     parser.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help=CLIStyle.color(
-            "Enable verbose mode (show process info and file details)",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        "-r", "--recursive", action="store_true", help="Include subdirectories."
     )
-
     parser.add_argument(
-        "--log",
-        action="store_true",
-        help=CLIStyle.color("Enable debug logging", CLIStyle.COLORS["CONTENT"]),
+        "-v", "--verbose", action="store_true", help="Show process and file details."
     )
+    parser.add_argument("--log", action="store_true", help="Enable debug logging.")
 
     # Parse arguments
     args = parser.parse_args()
@@ -779,25 +769,14 @@ def main() -> int:
         f"Arguments parsed: path={args.path}, recursive={args.recursive}, verbose={args.verbose}"
     )
 
-    # Main application logic in try-except block
+    if DEPENDENCY_ERROR is not None:
+        print(f"Missing required packages: {DEPENDENCY_ERROR}", file=sys.stderr)
+        print("Please install with: pip install watchdog rich psutil", file=sys.stderr)
+        return 1
+
     try:
-        # Validate path
-        watch_path = args.path
-        if not os.path.exists(watch_path):
-            print(
-                CLIStyle.color(
-                    f"Error: Path does not exist: {watch_path}",
-                    CLIStyle.COLORS["ERROR"],
-                )
-            )
-            return 1
-
-        # Create and start watcher
-        watcher = PathWatcher(watch_path, args.recursive, args.verbose)
-        watcher.start_watching()
-
-        return 0
-
+        watcher = PathWatcher(args.path, args.recursive, args.verbose)
+        return 0 if watcher.start_watching() else 1
     except KeyboardInterrupt:
         print(
             CLIStyle.color("\nOperation cancelled by user", CLIStyle.COLORS["WARNING"])
@@ -808,9 +787,17 @@ def main() -> int:
             import traceback
 
             traceback.print_exc()
-        print(CLIStyle.color(f"\nError: {str(e)}", CLIStyle.COLORS["ERROR"]))
+        print(f"\nError: {e}", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        try:
+            from colorama import init as colorama_init
+        except ImportError:
+            pass
+        else:
+            colorama_init(autoreset=True)
+
     sys.exit(main())

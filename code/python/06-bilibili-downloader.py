@@ -1,28 +1,25 @@
 # -*- coding: utf-8 -*-
-# pip install requests argparse
+# pip install requests  (Windows also requires colorama)
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import shutil
 import sys
+import textwrap
+import time
 import traceback
 from dataclasses import dataclass
 from datetime import datetime
 from functools import reduce
 from hashlib import md5
-import re
 from pathlib import Path
-import time
-from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, List, Optional, TextIO, Tuple
 from urllib.parse import urlencode
-
-if sys.platform == "win32":
-    from colorama import init as colorama_init
-
-    colorama_init(autoreset=True)
 
 import requests
 
@@ -147,7 +144,7 @@ def debug(
             handle.write(f"{message}\n")
         return
 
-    print(message)
+    print(message, file=sys.stderr)
 
 
 class CLIStyle:
@@ -181,7 +178,7 @@ class CLIStyle:
     }
 
     @staticmethod
-    def color(text: str = "", color: int = COLOR_TABLE[0]) -> str:
+    def color(text: str = "", color: int = 0, stream: Optional[TextIO] = None) -> str:
         """
         Apply ANSI color styling.
 
@@ -189,89 +186,153 @@ class CLIStyle:
         CLIStyle.color("Warning", CLIStyle.COLORS["WARNING"])
         ```
         """
+        if stream is None:
+            stream = sys.stdout
+        if (
+            not stream.isatty()
+            or "NO_COLOR" in os.environ
+            or os.getenv("TERM") == "dumb"
+        ):
+            return text
         template = CLIStyle.COLOR_TABLE.get(color, CLIStyle.COLOR_TABLE[0])
         return template.format(text)
 
 
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """
-    Argument parser that highlights option strings.
+    """Use synopsis and example suffixes relative to the current command."""
 
-    ```python
-    parser = ColoredArgumentParser(description="Example")
-    ```
-    """
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
 
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest)(1)
-            return metavar
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
 
-        parts: List[str] = []
-        if action.nargs == 0:
-            parts.extend(
-                CLIStyle.color(opt, CLIStyle.COLORS["SUB_TITLE"])
-                for opt in action.option_strings
-            )
-        else:
-            default = action.dest.upper()
-            args_string = self._format_args(action, default)
-            for opt in action.option_strings:
-                parts.append(
-                    CLIStyle.color(f"{opt} {args_string}", CLIStyle.COLORS["SUB_TITLE"])
-                )
-
-        return ", ".join(parts)
-
-
-def create_example_text(script_name: str) -> str:
-    """
-    Build CLI examples text for the epilog section.
-
-    ```python
-    create_example_text("06-bilibili-downloader.py")
-    ```
-    """
-    examples = [
-        (
-            "Save SESSDATA for later downloads",
-            f"{script_name} init 'SESSDATA=YOUR_SESSDATA; bili_jct=...'",
-        ),
-        (
-            "Download by BV id",
-            f"{script_name} BV1xx",
-        ),
-        (
-            "Download by URL",
-            f"{script_name} https://www.bilibili.com/video/BV1xx",
-        ),
-        (
-            "Download with custom path and quality",
-            f"{script_name} BV1xx --quality 80 --output /tmp",
-        ),
-    ]
-    notes = [
-        f"Saved credentials are stored in {CONFIG_FILE_NAME} under the current directory by default.",
-        f"Use --config or {CONFIG_FILE_ENV_KEY} to choose another credential file.",
-        f"SESSDATA can also be provided through --sessdata or {ENV_SESSDATA_KEY}.",
-        "Quality levels: 16 (360p), 32 (480p), 64 (720p), 80 (1080p).",
-        "Interrupted downloads keep .part files and resume automatically on rerun.",
-        "Use --resume for an old incomplete mp4; select the same video and quality.",
-        "init preserves the full browser Cookie when supplied, including device cookies.",
-    ]
-
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['TITLE'])}"
-    for description, command in examples:
-        text += (
-            f"\n  {CLIStyle.color(f'# {description}', CLIStyle.COLORS['EXAMPLE'])}"
-            f"\n  {CLIStyle.color(command, CLIStyle.COLORS['CONTENT'])}\n"
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
         )
 
-    text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['TITLE'])}"
-    for note in notes:
-        text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
 
-    return text
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
+
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
+
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if action.choices and not action.metavar:
+                value = "{" + ",".join(map(str, action.choices)) + "}"
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 @dataclass
@@ -341,9 +402,9 @@ class BilibiliClient:
         retry_delay: float = DEFAULT_RETRY_DELAY,
         cookie: str = "",
     ) -> None:
-        if timeout <= 0 or retries < 0 or retry_delay < 0:
+        if timeout <= 0 or retries < 0 or not 0 <= retry_delay < math.inf:
             raise ValueError(
-                "Timeout must be positive; retries and retry delay cannot be negative."
+                "Use a positive timeout, nonnegative retries and a finite nonnegative retry delay."
             )
         self.timeout = timeout
         self.retries = retries
@@ -373,7 +434,9 @@ class BilibiliClient:
             CLIStyle.color(
                 f"\n{reason}; retry {attempt}/{self.retries} in {delay:g}s...",
                 CLIStyle.COLORS["WARNING"],
-            )
+                sys.stderr,
+            ),
+            file=sys.stderr,
         )
         time.sleep(delay)
 
@@ -404,6 +467,8 @@ class BilibiliClient:
                 response = self.session.get(url, params=params, timeout=self.timeout)
                 response.raise_for_status()
                 payload = response.json()
+                if not isinstance(payload, dict):
+                    raise RuntimeError("Expected a JSON object from the Bilibili API.")
                 code = payload.get("code", 0)
                 if code in {-352, -412, -509}:
                     raise requests.HTTPError(
@@ -477,7 +542,9 @@ class BilibiliClient:
                 CLIStyle.color(
                     "Metadata API was rejected; reading metadata from the video page...",
                     CLIStyle.COLORS["WARNING"],
-                )
+                    sys.stderr,
+                ),
+                file=sys.stderr,
             )
             data = self._fetch_video_page_data(bvid)
         debug("video details fetched", bvid=bvid)
@@ -582,7 +649,9 @@ class BilibiliClient:
                 CLIStyle.color(
                     f"Resuming from {format_size(initial_size)}",
                     CLIStyle.COLORS["CONTENT"],
-                )
+                    sys.stderr,
+                ),
+                file=sys.stderr,
             )
         start_time = time.monotonic()
         segment_start = 0
@@ -607,7 +676,7 @@ class BilibiliClient:
                 )
         os.replace(partial_path, target_path)
         state_path.unlink()
-        print(CLIStyle.color(""))
+        print(file=sys.stderr)
 
     def _download_segment(
         self,
@@ -749,7 +818,8 @@ class BilibiliClient:
                 destination.tell(), total_size, start_time, initial_size
             )
             print(
-                "\r" + CLIStyle.color(progress, CLIStyle.COLORS["CONTENT"]),
+                "\r" + CLIStyle.color(progress, CLIStyle.COLORS["CONTENT"], sys.stderr),
+                file=sys.stderr,
                 end="",
                 flush=True,
             )
@@ -1276,96 +1346,72 @@ def add_download_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "target",
         nargs="?",
-        help=CLIStyle.color(
-            "Bilibili video URL or BV id; detected automatically",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Bilibili video URL or BV id; detected automatically",
     )
-    parser.add_argument(
+    group = parser.add_argument_group("Video source")
+    group.add_argument(
         "--bvid",
-        help=CLIStyle.color(
-            "Bilibili video ID (BV...). Kept for compatibility.",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Bilibili video ID (BV...). Kept for compatibility.",
     )
-    parser.add_argument(
+    group.add_argument(
         "--url",
-        help=CLIStyle.color(
-            "Video URL. Kept for compatibility.",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Video URL. Kept for compatibility.",
     )
-    parser.add_argument(
+    group = parser.add_argument_group("Credentials")
+    group.add_argument(
         "--sessdata",
-        help=CLIStyle.color(
-            "SESSDATA value or full Cookie header; overrides saved credentials",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="SESSDATA value or full Cookie header; overrides saved credentials",
     )
-    parser.add_argument(
+    group.add_argument(
         "--config",
-        help=CLIStyle.color(
-            f"Credential env file path; default: ./{CONFIG_FILE_NAME}",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help=f"Credential env file path; default: ./{CONFIG_FILE_NAME}",
     )
-    parser.add_argument(
+    group = parser.add_argument_group("Download settings")
+    group.add_argument(
         "--output",
-        help=CLIStyle.color(
-            "Directory or filename for the downloaded video",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Directory or filename for the downloaded video",
     )
-    parser.add_argument(
+    group.add_argument(
         "--quality",
         type=int,
         default=DEFAULT_VIDEO_QUALITY,
         choices=[16, 32, 64, 80],
-        help=CLIStyle.color("Preferred quality level", CLIStyle.COLORS["CONTENT"]),
+        help="Preferred quality level (default: %(default)s)",
     )
-    parser.add_argument(
+    group = parser.add_argument_group("Network and retries")
+    group.add_argument(
         "--timeout",
         type=int,
         default=DEFAULT_REQUEST_TIMEOUT,
-        help=CLIStyle.color("Request timeout in seconds", CLIStyle.COLORS["CONTENT"]),
+        help="Request timeout in seconds (default: %(default)s)",
     )
-    parser.add_argument(
+    group.add_argument(
         "--retries",
         type=int,
         default=DEFAULT_RETRIES,
-        help=CLIStyle.color(
-            "Retry count after a network failure (default: 4)",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Retry count after a network failure (default: 4)",
     )
-    parser.add_argument(
+    group.add_argument(
         "--retry-delay",
         type=float,
         default=DEFAULT_RETRY_DELAY,
-        help=CLIStyle.color(
-            "Initial retry delay in seconds (default: 2)", CLIStyle.COLORS["CONTENT"]
-        ),
+        help="Initial retry delay in seconds (default: 2)",
     )
-    parser.add_argument(
+    group.add_argument(
         "--resume",
         action="store_true",
-        help=CLIStyle.color(
-            "Resume an existing mp4 from an older interrupted download",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Resume an existing mp4 from an older interrupted download",
     )
-    parser.add_argument(
+    group = parser.add_argument_group("Output")
+    group.add_argument(
         "--metadata",
         action="store_true",
-        help=CLIStyle.color(
-            "Write video metadata JSON next to the mp4 file",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Write video metadata JSON next to the mp4 file",
     )
-    parser.add_argument(
+    group.add_argument(
         "--log",
         action="store_true",
-        help=CLIStyle.color("Enable debug output", CLIStyle.COLORS["CONTENT"]),
+        help="Enable debug output",
     )
 
 
@@ -1377,60 +1423,96 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     args = parse_arguments(["BV1xx"])
     ```
     """
-    script_name = Path(sys.argv[0]).name
-    parser = ColoredArgumentParser(
-        description=CLIStyle.color(
-            "Download Bilibili videos using the authenticated WBI API.",
-            CLIStyle.COLORS["TITLE"],
+    init_caption = "Save SESSDATA for later downloads"
+    cookie_example = "'SESSDATA=YOUR_SESSDATA; bili_jct=...'"
+    download_examples = (
+        (
+            "Download by BV id",
+            "BV1xx411c7mD",
         ),
-        epilog=create_example_text(script_name),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        (
+            "Download by URL",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+        ),
+        (
+            "Download with custom path and quality",
+            "BV1xx411c7mD --quality 80 --output /tmp",
+        ),
     )
+    config_notes = (
+        f"Saved credentials are stored in {CONFIG_FILE_NAME} under the current directory by default.",
+        f"Use --config or {CONFIG_FILE_ENV_KEY} to choose another credential file.",
+    )
+    download_notes = (
+        f"SESSDATA can also be provided through --sessdata or {ENV_SESSDATA_KEY}.",
+        "Quality levels: 16 (360p), 32 (480p), 64 (720p), 80 (1080p).",
+        "Interrupted downloads keep .part files and resume automatically on rerun.",
+        "Use --resume for an old incomplete mp4; select the same video and quality.",
+    )
+    cookie_note = "init preserves the full browser Cookie when supplied, including device cookies."
 
-    subparsers = parser.add_subparsers(
-        dest="command",
-        parser_class=ColoredArgumentParser,
+    parser = ColoredArgumentParser(
+        title="Bilibili downloader",
+        description="Download Bilibili videos using the authenticated WBI API.",
+        synopsis="[download] [options] TARGET | init [options] COOKIE",
+        no_args="Report a missing video target and exit with status 1.",
+        examples=((init_caption, f"init {cookie_example}"), *download_examples),
+        notes=(
+            "The download command is optional.",
+            *config_notes,
+            *download_notes,
+            cookie_note,
+        ),
     )
+    subparsers = parser.add_subparsers(dest="command", prog=parser.prog)
     init_parser = subparsers.add_parser(
         "init",
-        help=CLIStyle.color(
-            "Save Bilibili Cookie/SESSDATA", CLIStyle.COLORS["CONTENT"]
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(script_name),
+        group="Credentials",
+        help="Save Bilibili Cookie/SESSDATA",
+        description="Save a Bilibili Cookie or SESSDATA for later downloads.",
+        synopsis="[options] COOKIE",
+        examples=((init_caption, cookie_example),),
+        notes=(*config_notes, cookie_note),
     )
     init_parser.add_argument(
         "cookie",
-        help=CLIStyle.color(
-            "Full Cookie header or raw SESSDATA value",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Full Cookie header or raw SESSDATA value",
     )
     init_parser.add_argument(
         "--config",
-        help=CLIStyle.color(
-            f"Credential env file path; default: ./{CONFIG_FILE_NAME}",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help=f"Credential env file path; default: ./{CONFIG_FILE_NAME}",
     )
     init_parser.add_argument(
         "--log",
         action="store_true",
-        help=CLIStyle.color("Enable debug output", CLIStyle.COLORS["CONTENT"]),
+        help="Enable debug output",
     )
 
     download_parser = subparsers.add_parser(
         "download",
-        help=CLIStyle.color(
-            "Download a video by URL or BV id", CLIStyle.COLORS["CONTENT"]
+        group="Video",
+        help="Download a video by URL or BV id",
+        description="Download a Bilibili video by URL or BV ID.",
+        synopsis="[options] [TARGET]",
+        examples=download_examples,
+        notes=(
+            "Supply exactly one of TARGET, --bvid or --url.",
+            *config_notes,
+            *download_notes,
         ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(script_name),
     )
     add_download_arguments(download_parser)
 
     argument_values = sys.argv[1:] if argv is None else argv
-    return parser.parse_args(normalize_argv(argument_values))
+    args = parser.parse_args(normalize_argv(argument_values))
+    if args.command == "download":
+        if args.timeout <= 0:
+            download_parser.error("--timeout must be positive")
+        if args.retries < 0:
+            download_parser.error("--retries cannot be negative")
+        if not 0 <= args.retry_delay < math.inf:
+            download_parser.error("--retry-delay must be finite and nonnegative")
+    return args
 
 
 def write_metadata(metadata: Dict[str, Any], target_path: Path) -> None:
@@ -1447,17 +1529,8 @@ def write_metadata(metadata: Dict[str, Any], target_path: Path) -> None:
     debug("metadata written", path=str(metadata_path))
 
 
-def main() -> int:
-    """
-    Main entry point for the downloader.
-
-    ```python
-    if __name__ == "__main__":
-        sys.exit(main())
-    ```
-    """
-    args = parse_arguments()
-
+def _run(args: argparse.Namespace) -> int:
+    """Handle a validated credentials or download command."""
     global DEBUG_MODE
     DEBUG_MODE = args.log
 
@@ -1483,11 +1556,25 @@ def main() -> int:
         retry_delay=args.retry_delay,
         cookie=resolve_cookie(args.sessdata, config_path),
     )
+    with client.session:
+        return _download(client, args, bvid, initial_path, explicit_filename)
+
+
+def _download(
+    client: BilibiliClient,
+    args: argparse.Namespace,
+    bvid: str,
+    initial_path: Path,
+    explicit_filename: bool,
+) -> int:
+    """Run the download while the caller owns the HTTP session."""
     print(
         CLIStyle.color(
             "Fetching video metadata...",
             CLIStyle.COLORS["CONTENT"],
-        )
+            sys.stderr,
+        ),
+        file=sys.stderr,
     )
     details = client.fetch_video_details(bvid)
     output_path = initial_path
@@ -1513,7 +1600,9 @@ def main() -> int:
         CLIStyle.color(
             "Retrieving stream information...",
             CLIStyle.COLORS["CONTENT"],
-        )
+            sys.stderr,
+        ),
+        file=sys.stderr,
     )
     streams = client.fetch_streams(details.bvid, details.cid, args.quality)
     print(
@@ -1528,7 +1617,9 @@ def main() -> int:
         CLIStyle.color(
             "Downloading video...",
             CLIStyle.COLORS["CONTENT"],
-        )
+            sys.stderr,
+        ),
+        file=sys.stderr,
     )
     client.download_streams(
         streams,
@@ -1558,19 +1649,34 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
+def main() -> int:
+    """Map operational failures and cancellation to CLI exit codes."""
     try:
-        sys.exit(main())
+        return _run(parse_arguments())
     except KeyboardInterrupt:
         print(
             CLIStyle.color(
                 "\nOperation cancelled by user",
                 CLIStyle.COLORS["WARNING"],
-            )
+                sys.stderr,
+            ),
+            file=sys.stderr,
         )
-        sys.exit(0)
+        return 0
     except Exception as exc:  # pylint: disable=broad-except
         if DEBUG_MODE:
             traceback.print_exc()
-        print(CLIStyle.color(f"\nError: {exc}", CLIStyle.COLORS["ERROR"]))
-        sys.exit(1)
+        print(
+            CLIStyle.color(f"\nError: {exc}", CLIStyle.COLORS["ERROR"], sys.stderr),
+            file=sys.stderr,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        from colorama import init as colorama_init
+
+        colorama_init(autoreset=True)
+
+    raise SystemExit(main())

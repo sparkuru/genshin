@@ -3,6 +3,8 @@
 # pip install requests pycryptodome
 
 
+from __future__ import annotations
+
 import argparse
 import base64
 import binascii
@@ -10,15 +12,21 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
 import sys
+import textwrap
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, TextIO
 
-import requests
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad, unpad
+DEPENDENCY_ERROR: str | None = None
+try:
+    import requests
+    from Crypto.Cipher import AES
+    from Crypto.Util.Padding import pad, unpad
+except ImportError as error:
+    DEPENDENCY_ERROR = str(error)
 
 DEBUG_MODE = False
 
@@ -51,8 +59,14 @@ class CLIStyle:
     }
 
     @staticmethod
-    def color(text: str = "", color: int = 3) -> str:
+    def color(
+        text: str = "", color: int = 3, *, stream: TextIO | None = None
+    ) -> str:
         """Return text wrapped in the requested terminal color."""
+        if stream is None:
+            stream = sys.stdout
+        if not stream.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return str(text)
         color_table = {
             0: "{}",
             1: "\033[1;30m{}\033[0m",
@@ -68,76 +82,138 @@ class CLIStyle:
 
 
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Apply semantic colors to argparse usage and help text."""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest)(1)
-            return CLIStyle.color(metavar, CLIStyle.COLORS["SUB_TITLE"])
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
 
-        if action.nargs == 0:
-            return ", ".join(
-                CLIStyle.color(option, CLIStyle.COLORS["SUB_TITLE"])
-                for option in action.option_strings
-            )
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
 
-        args_string = self._format_args(action, action.dest.upper())
-        colored_args = CLIStyle.color(args_string, CLIStyle.COLORS["CONTENT"])
-        return ", ".join(
-            CLIStyle.color(option, CLIStyle.COLORS["SUB_TITLE"])
-            + f" {colored_args}"
-            for option in action.option_strings
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
         )
 
-    def _format_action(self, action: argparse.Action) -> str:
-        original_help = action.help
-        if original_help not in (None, argparse.SUPPRESS):
-            action.help = CLIStyle.color(original_help, CLIStyle.COLORS["CONTENT"])
-        try:
-            return super()._format_action(action)
-        finally:
-            action.help = original_help
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
 
-    def format_help(self) -> str:
-        """Render help with colored descriptions and section titles."""
-        formatter = self._get_formatter()
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
             )
-        formatter.add_usage(
-            self.usage,
-            self._actions,
-            self._mutually_exclusive_groups,
-        )
-        for action_group in self._action_groups:
-            formatter.start_section(
-                CLIStyle.color(action_group.title, CLIStyle.COLORS["TITLE"])
-            )
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
-        if self.epilog:
-            formatter.add_text(self.epilog)
-        return formatter.format_help()
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
 
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
 
-def create_example_text(
-    script_name: str,
-    examples: list[tuple[str, str]],
-    notes: list[str] | None = None,
-) -> str:
-    """Build the structured, colorized help epilog."""
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-    for description, command in examples:
-        text += (
-            f"\n  {CLIStyle.color(f'# {description}', CLIStyle.COLORS['EXAMPLE'])}"
-            f"\n  {CLIStyle.color(f'{script_name} {command}', CLIStyle.COLORS['CONTENT'])}\n"
-        )
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
-    return text
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 @dataclass(frozen=True)
@@ -324,6 +400,7 @@ def debug(message: str) -> None:
             CLIStyle.color(
                 f"[debug] {message}",
                 CLIStyle.COLORS["WARNING"],
+                stream=sys.stderr,
             ),
             file=sys.stderr,
         )
@@ -350,6 +427,7 @@ def print_error(message: str) -> None:
         CLIStyle.color(
             f"Error: {message}",
             CLIStyle.COLORS["ERROR"],
+            stream=sys.stderr,
         ),
         file=sys.stderr,
     )
@@ -357,25 +435,24 @@ def print_error(message: str) -> None:
 
 def create_parser(script_name: str) -> ColoredArgumentParser:
     """Create the submit/query command-line parser."""
+    query_notes = (
+        "Query uses the local archive's fileSize and md5 and the server's original fileName.",
+        "Use --file-name for lookup and request signing. It defaults to the local filename.",
+    )
     parser = ColoredArgumentParser(
         prog=script_name,
-        description="Minimal encrypted archive password submit/query client.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(
-            script_name,
-            [
-                ("Submit a password", 'submit "a.zip" "123456"'),
-                (
-                    "Query with a service filename",
-                    'query "local.zip" --file-name "remote.zip"',
-                ),
-            ],
-            [
-                "Place --log before the subcommand to enable diagnostics.",
-                "The password is sent only for the submit operation.",
-                "Query uses the local archive path, its computed fileSize and md5, and the server's original fileName.",
-                "Use --file-name to supply the server's fileName for lookup and request signing; otherwise the local filename is used.",
-            ],
+        title="Uniszip",
+        description="Submit or query a password for an encrypted archive.",
+        synopsis="[--log] COMMAND ...",
+        no_args="Report a missing command and exit with status 2.",
+        examples=(
+            ("Show submission help", "submit --help"),
+            ("Show query help", "query --help"),
+        ),
+        notes=(
+            "Place --log before the command to enable diagnostics.",
+            "Only submit sends a password.",
+            *query_notes,
         ),
     )
     parser.add_argument(
@@ -393,13 +470,12 @@ def create_parser(script_name: str) -> ColoredArgumentParser:
 
     submit_parser = subparsers.add_parser(
         "submit",
+        prog=f"{script_name} submit",
+        group="Archive passwords",
         description="Submit one archive password.",
         help="Submit one archive password.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(
-            script_name,
-            [("Submit a password", 'submit "a.zip" "123456"')],
-        ),
+        synopsis="[options] ARCHIVE PASSWORD",
+        examples=(("Show submission help", "--help"),),
     )
     submit_parser.add_argument(
         "path",
@@ -415,38 +491,29 @@ def create_parser(script_name: str) -> ColoredArgumentParser:
         "--file-name",
         dest="file_name",
         metavar="NAME",
-        help="Filename sent to the service; defaults to the local filename.",
+        help="Send this filename to the service (default: local filename).",
     )
 
     query_parser = subparsers.add_parser(
         "query",
-        description="Query by the service fileName, fileSize, and md5.",
+        prog=f"{script_name} query",
+        group="Archive passwords",
+        description="Query an archive password by fileName, fileSize and md5.",
         help="Query one archive password.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(
-            script_name,
-            [
-                (
-                    "Query with a service filename",
-                    'query "local.zip" --file-name "remote.zip"',
-                )
-            ],
-            [
-                "Query uses the local archive path, its computed fileSize and md5, and the server's original fileName.",
-                "Use --file-name to supply the server's fileName for lookup and request signing; otherwise the local filename is used.",
-            ],
-        ),
+        synopsis="[options] ARCHIVE",
+        examples=(("Show query help", "--help"),),
+        notes=query_notes,
     )
     query_parser.add_argument(
         "path",
         metavar="ARCHIVE",
-        help="Local archive path; fileSize and md5 are computed from it.",
+        help="Compute fileSize and md5 from this local archive.",
     )
     query_parser.add_argument(
         "--file-name",
         dest="file_name",
         metavar="NAME",
-        help="Server's original fileName for lookup and request signing; it does not rename the local file.",
+        help="Use the original server filename for lookup and signing without renaming the local file.",
     )
     return parser
 
@@ -463,6 +530,9 @@ def main() -> int:
 
     args = parse_args()
     DEBUG_MODE = args.log
+    if DEPENDENCY_ERROR is not None:
+        print_error(f"{DEPENDENCY_ERROR}. Install requests and pycryptodome.")
+        return 1
     try:
         archive = ArchiveMetadata.from_path(Path(args.path), args.file_name)
         emit("fileName", archive.file_name, CLIStyle.COLORS["TITLE"])
@@ -484,13 +554,13 @@ def main() -> int:
                     if password is not None:
                         emit("[query] password", password, CLIStyle.COLORS["TITLE"])
         return 0
-    except FileNotFoundError as error:
-        print_error(str(error))
-        return 1
     except requests.RequestException as error:
         if DEBUG_MODE:
             traceback.print_exc()
         print_error(f"request failed: {error}")
+        return 1
+    except OSError as error:
+        print_error(str(error))
         return 1
     except Exception as error:
         if DEBUG_MODE:

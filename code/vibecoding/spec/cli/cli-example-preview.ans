@@ -1,0 +1,35 @@
+[90m$ [0mneohive --help
+[36mNeoHive[0m
+Usage: neohive [command] [options]
+[90mRun neohive to start or reuse the local service.[0m
+
+[1mLocal service[0m
+
+[36m  Health and diagnostics[0m
+[36m    status[0m               Show node and pairing status
+[36m    doctor [--fix][0m       Check the service and optionally repair it
+[36m    logs[0m                 Follow service and browser logs
+
+[36m  Browser access[0m
+[36m    open [--code][0m        Open the dashboard
+[36m    assist[0m               Open the desktop for human assistance
+
+[1mNetwork[0m
+
+[36m  Peer connections[0m
+[36m    peers[0m                List paired and discovered nodes
+[36m    pair[0m                 Connect to a peer
+[36m    pairing-code[0m         Create a one-time pairing code
+
+[1mHelp[0m
+
+[36m    --help[0m               List all commands
+
+[90m$ [0mneohive doctor --browser
+[32m  ✓ [0mLocal service is running
+[33m  ! [0mOne OpenCode session is disconnected
+[31m  ✗ [0mBrowser check failed
+
+[1mSuggestions[0m
+[36m  neohive doctor --fix[0m      Reconnect failed sessions
+[36m  neohive logs[0m              Inspect the browser failure

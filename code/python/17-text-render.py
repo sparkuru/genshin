@@ -7,15 +7,19 @@ import asyncio
 import html
 import importlib
 import inspect
+import math
+import os
 import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import tempfile
 import traceback
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, TextIO
 from urllib.parse import unquote, urlparse
 
 
@@ -72,8 +76,14 @@ class CLIStyle:
     }
 
     @staticmethod
-    def color(text: str = "", color: int = COLORS["CONTENT"]) -> str:
+    def color(
+        text: str = "", color: int = COLORS["CONTENT"], *, stream: TextIO | None = None
+    ) -> str:
         """Unified color processing function."""
+        if stream is None:
+            stream = sys.stdout
+        if not stream.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return text
         color_table = {
             0: "{}",
             1: "\033[1;30m{}\033[0m",
@@ -90,54 +100,148 @@ class CLIStyle:
     @staticmethod
     def print(text: str = "", color: int = COLORS["CONTENT"]) -> None:
         """Print styled terminal output."""
-        print(CLIStyle.color(text, color))
+        print(CLIStyle.color(text, color, stream=sys.stdout))
+
+    @staticmethod
+    def error(text: str) -> None:
+        """Write a styled error to stderr."""
+        message = CLIStyle.color(text, CLIStyle.COLORS["ERROR"], stream=sys.stderr)
+        print(message, file=sys.stderr)
 
 
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Argument parser with colored help output."""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        """Colorize option names in help output."""
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest)(1)
-            return CLIStyle.color(metavar, CLIStyle.COLORS["CONTENT"])
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
 
-        parts = []
-        if action.nargs == 0:
-            for option_string in action.option_strings:
-                parts.append(
-                    CLIStyle.color(option_string, CLIStyle.COLORS["SUB_TITLE"])
-                )
-            return ", ".join(parts)
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
 
-        args_string = self._format_args(action, action.dest.upper())
-        for option_string in action.option_strings:
-            parts.append(
-                CLIStyle.color(
-                    f"{option_string} {args_string}",
-                    CLIStyle.COLORS["SUB_TITLE"],
-                )
-            )
-        return ", ".join(parts)
-
-    def format_help(self) -> str:
-        """Format colorized help text."""
-        formatter = self._get_formatter()
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
-            )
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-        formatter.add_text(
-            CLIStyle.color("\nOptional Arguments:", CLIStyle.COLORS["TITLE"])
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
         )
-        for action_group in self._action_groups:
-            formatter.start_section(action_group.title)
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
-        if self.epilog:
-            formatter.add_text(self.epilog)
-        return formatter.format_help()
+
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
+
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
+
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 def debug(*args: Any, **kwargs: Any) -> None:
@@ -157,33 +261,11 @@ def debug(*args: Any, **kwargs: Any) -> None:
     if caller:
         location = f"{Path(caller.f_code.co_filename).name}:{caller.f_lineno}"
     print(
-        CLIStyle.color(f"[DEBUG {location}]", CLIStyle.COLORS["WARNING"]),
+        CLIStyle.color(f"[DEBUG {location}]", CLIStyle.COLORS["WARNING"], stream=sys.stderr),
         *args,
         file=sys.stderr,
         **kwargs,
     )
-
-
-def create_example_text(
-    script_name: str, examples: list[tuple[str, str]], notes: list[str] | None = None
-) -> str:
-    """
-    Build a colorized example block for argparse epilog.
-    ```python
-    create_example_text("render.py", [("Render", "document.md -o output.png")])
-
-    return = str
-    ```
-    """
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-    for desc, cmd in examples:
-        text += f"\n  {CLIStyle.color(f'# {desc}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += f"\n  {CLIStyle.color(f'{script_name} {cmd}', CLIStyle.COLORS['CONTENT'])}\n"
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
-    return text
 
 
 def load_markdown_module() -> Any | None:
@@ -957,6 +1039,15 @@ def write_text_output(output: Path, content: str) -> None:
     output.write_text(content, encoding="utf-8")
 
 
+@contextmanager
+def _temporary_html(content: str) -> Iterator[Path]:
+    """Close the document before browser access and clean up even on launch failure."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "render.html"
+        path.write_text(content, encoding="utf-8")
+        yield path
+
+
 async def render_with_playwright(
     html_content: str, options: RenderOptions, async_playwright: Any
 ) -> None:
@@ -969,32 +1060,26 @@ async def render_with_playwright(
     ```
     """
     options.output.parent.mkdir(parents=True, exist_ok=True)
-    temp_file = tempfile.NamedTemporaryFile(
-        "w", suffix=".html", delete=False, encoding="utf-8"
-    )
-    temp_path = Path(temp_file.name)
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         try:
-            temp_file.write(html_content)
-            temp_file.close()
-            page = await browser.new_page(
-                viewport={"width": options.width, "height": 900},
-                device_scale_factor=options.scale,
-            )
-            await page.goto(temp_path.as_uri(), wait_until="networkidle")
-            if options.output_format == "png":
-                await page.screenshot(path=str(options.output), full_page=True)
-            else:
-                await page.pdf(
-                    path=str(options.output),
-                    print_background=True,
-                    width=f"{options.width}px",
+            with _temporary_html(html_content) as temp_path:
+                page = await browser.new_page(
+                    viewport={"width": options.width, "height": 900},
+                    device_scale_factor=options.scale,
                 )
+                await page.goto(temp_path.as_uri(), wait_until="networkidle")
+                if options.output_format == "png":
+                    await page.screenshot(path=str(options.output), full_page=True)
+                else:
+                    await page.pdf(
+                        path=str(options.output),
+                        print_background=True,
+                        width=f"{options.width}px",
+                    )
         finally:
             await browser.close()
-            temp_file.close()
-            temp_path.unlink(missing_ok=True)
+
 
 
 def find_chrome_executable() -> str | None:
@@ -1620,13 +1705,7 @@ def render_with_chrome_cli(
     ```
     """
     options.output.parent.mkdir(parents=True, exist_ok=True)
-    temp_file = tempfile.NamedTemporaryFile(
-        "w", suffix=".html", delete=False, encoding="utf-8"
-    )
-    temp_path = Path(temp_file.name)
-    try:
-        temp_file.write(html_content)
-        temp_file.close()
+    with _temporary_html(html_content) as temp_path:
         window_height = estimate_chrome_height(text, options)
         command = [
             chrome_path,
@@ -1648,9 +1727,6 @@ def render_with_chrome_cli(
             stderr=subprocess.PIPE,
             text=True,
         )
-    finally:
-        temp_file.close()
-        temp_path.unlink(missing_ok=True)
 
 
 def render_browser_output(html_content: str, options: RenderOptions, text: str) -> None:
@@ -1701,7 +1777,6 @@ def create_parser() -> argparse.ArgumentParser:
     return = argparse.ArgumentParser
     ```
     """
-    script_name = Path(sys.argv[0]).name
     examples = [
         ("Render plain text to PNG", "input.txt -o output.png"),
         ("Render Markdown to PDF", "document.md -o document.pdf"),
@@ -1710,7 +1785,7 @@ def create_parser() -> argparse.ArgumentParser:
         ("Read command output from stdin", "@- --input-format ansi -o command.png"),
     ]
     notes = [
-        "Input format auto-detects Markdown by file extension.",
+        "Input format auto-detects Markdown by file extension. Output defaults to PNG unless the path specifies another format.",
         "Default output is written to the current working directory.",
         "Markdown relative image paths are resolved from the input file directory.",
         "PNG and PDF output use Playwright Chromium or headless Chrome when available.",
@@ -1721,92 +1796,84 @@ def create_parser() -> argparse.ArgumentParser:
     ]
     parser = ColoredArgumentParser(
         description="Render text, ANSI terminal output, or Markdown to HTML, PNG, or PDF.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(script_name, examples, notes),
+        title="Text renderer",
+        synopsis="[options] INPUT",
+        no_args="Report a missing input and exit with status 2.",
+        examples=tuple(examples),
+        notes=tuple(notes),
     )
     parser.add_argument(
         "source",
-        metavar=CLIStyle.color("INPUT", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color(
-            "Input file path, or @- for stdin", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="INPUT",
+        help="Input file path, or @- for stdin",
     )
-    parser.add_argument(
+    output = parser.add_argument_group("Output")
+    output.add_argument(
         "-o",
         "--output",
-        metavar=CLIStyle.color("PATH", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color(
-            "Output file or directory. Format is inferred from file extension by default",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        metavar="PATH",
+        help="Output file or directory. Format is inferred from file extension by default",
     )
-    parser.add_argument(
+    output.add_argument(
         "-f",
         "--format",
         choices=["auto", "png", "pdf", "html", "raw-html"],
         default="auto",
-        metavar=CLIStyle.color("FORMAT", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color(
-            "Output format: auto, png, pdf, html, raw-html", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="FORMAT",
+        help="Output format: auto, png, pdf, html, raw-html",
     )
     parser.add_argument(
         "--input-format",
         choices=["auto", "text", "markdown", "ansi"],
         default="auto",
-        metavar=CLIStyle.color("FORMAT", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color(
-            "Input format: auto, text, markdown, ansi", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="FORMAT",
+        help="Input format: auto, text, markdown, ansi",
     )
-    parser.add_argument(
+    layout = parser.add_argument_group("Appearance")
+    layout.add_argument(
         "--theme",
         choices=["terminal", "light", "print"],
         default="light",
-        metavar=CLIStyle.color("THEME", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color(
-            "Theme for styled HTML, PNG, and PDF", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="THEME",
+        help="Theme for HTML, PNG and PDF: terminal, light (default) or print",
     )
-    parser.add_argument(
+    layout.add_argument(
         "--width",
         type=int,
         default=1440,
-        metavar=CLIStyle.color("PX", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color(
-            "Render viewport width in pixels", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="PX",
+        help="Render viewport width in pixels",
     )
-    parser.add_argument(
+    layout.add_argument(
         "--font-size",
         type=int,
         default=16,
-        metavar=CLIStyle.color("PX", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color("Base font size in pixels", CLIStyle.COLORS["CONTENT"]),
+        metavar="PX",
+        help="Base font size in pixels",
     )
-    parser.add_argument(
+    layout.add_argument(
         "--padding",
         type=int,
         default=28,
-        metavar=CLIStyle.color("PX", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color("Page padding in pixels", CLIStyle.COLORS["CONTENT"]),
+        metavar="PX",
+        help="Page padding in pixels",
     )
-    parser.add_argument(
+    layout.add_argument(
         "--scale",
         type=float,
         default=2.0,
-        metavar=CLIStyle.color("RATIO", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color("PNG device scale factor", CLIStyle.COLORS["CONTENT"]),
+        metavar="RATIO",
+        help="PNG device scale factor",
     )
-    parser.add_argument(
+    layout.add_argument(
         "--no-wrap",
         action="store_true",
-        help=CLIStyle.color("Keep long lines unwrapped", CLIStyle.COLORS["CONTENT"]),
+        help="Keep long lines unwrapped",
     )
     parser.add_argument(
         "--log",
         action="store_true",
-        help=CLIStyle.color("Enable debug output", CLIStyle.COLORS["CONTENT"]),
+        help="Enable debug output",
     )
     return parser
 
@@ -1855,8 +1922,8 @@ def validate_options(options: RenderOptions) -> None:
         raise ValueError("--font-size must be at least 8")
     if options.padding < 0:
         raise ValueError("--padding must be zero or greater")
-    if options.scale <= 0:
-        raise ValueError("--scale must be greater than zero")
+    if not math.isfinite(options.scale) or options.scale <= 0:
+        raise ValueError("--scale must be finite and greater than zero")
 
 
 def run_render(options: RenderOptions) -> None:
@@ -1878,7 +1945,6 @@ def run_render(options: RenderOptions) -> None:
         write_text_output(options.output, html_content)
     else:
         render_browser_output(html_content, options, text)
-    CLIStyle.print(f"Wrote {options.output}", CLIStyle.COLORS["CONTENT"])
 
 
 def main() -> int:
@@ -1898,16 +1964,15 @@ def main() -> int:
     try:
         options = parse_options(args)
         run_render(options)
+        CLIStyle.print(f"Wrote {options.output}", CLIStyle.COLORS["CONTENT"])
         return 0
     except FileNotFoundError as exc:
-        CLIStyle.print(
-            f"Error: file not found: {exc.filename}", CLIStyle.COLORS["ERROR"]
-        )
+        CLIStyle.error(f"Error: file not found: {exc.filename}")
         return 1
     except Exception as exc:
         if DEBUG_MODE:
             traceback.print_exc()
-        CLIStyle.print(f"Error: {exc}", CLIStyle.COLORS["ERROR"])
+        CLIStyle.error(f"Error: {exc}")
         return 1
 
 

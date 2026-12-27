@@ -16,19 +16,14 @@ import shutil
 import socket
 import subprocess
 import sys
+import textwrap
 import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from queue import Empty, Queue
 from threading import Thread
+from typing import Any, TextIO
 from urllib.parse import urlsplit
-
-import requests
-
-if sys.platform == "win32":
-    from colorama import init as colorama_init
-
-    colorama_init(autoreset=True)
 
 
 # CLI Style Template
@@ -45,8 +40,18 @@ class CLIStyle:
     }
 
     @staticmethod
-    def color(text: str = "", color: int = COLORS["CONTENT"]) -> str:
+    def color(
+        text: str = "", color: int = COLORS["CONTENT"], stream: TextIO | None = None
+    ) -> str:
         """Unified color function"""
+        if stream is None:
+            stream = sys.stdout
+        if (
+            not stream.isatty()
+            or "NO_COLOR" in os.environ
+            or os.getenv("TERM") == "dumb"
+        ):
+            return text
         color_table = {
             0: "{}",  # No color
             1: "\033[1;30m{}\033[0m",  # Black bold
@@ -61,66 +66,141 @@ class CLIStyle:
         return color_table[color].format(text)
 
 
-class ColoredHelpFormatter(argparse.RawDescriptionHelpFormatter):
-    """Apply option colors while preserving structured examples."""
-
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        """Color each option spelling in the generated invocation."""
-        invocation = super()._format_action_invocation(action)
-        for option in action.option_strings:
-            invocation = invocation.replace(
-                option, CLIStyle.color(option, CLIStyle.COLORS["SUB_TITLE"]), 1
-            )
-        return invocation
-
-
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Unified command line argument parser"""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def format_help(self) -> str:
-        """Render colored descriptions, argument sections, and examples."""
-        formatter = self._get_formatter()
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
 
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
-            )
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
 
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-
-        formatter.add_text(
-            CLIStyle.color("\nOptional Arguments:", CLIStyle.COLORS["TITLE"])
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
         )
-        for action_group in self._action_groups:
-            formatter.start_section(
-                CLIStyle.color(action_group.title, CLIStyle.COLORS["TITLE"])
+
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
             )
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
 
-        if self.epilog:
-            formatter.add_text(self.epilog)
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
 
-        return formatter.format_help()
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
 
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if action.choices and not action.metavar:
+                value = "{" + ",".join(map(str, action.choices)) + "}"
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
 
-def create_example_text(script_name: str, examples: list, notes: list = None) -> str:
-    """Create unified example text"""
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
 
-    for desc, cmd in examples:
-        text += f"\n  {CLIStyle.color(f'# {desc}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += (
-            f"\n  {CLIStyle.color(f'{script_name} {cmd}', CLIStyle.COLORS['CONTENT'])}"
-        )
-        text += "\n"
-
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
-
-    return text
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 @dataclass
@@ -808,44 +888,29 @@ def run_trace(args: argparse.Namespace) -> int:
 
 
 def execute_request(url: str, headers: dict[str, str], timeout: int = 5) -> str:
-    """Execute HTTP request and return response text"""
+    """Return response text or raise a lookup error without exiting the caller."""
     try:
-        response = requests.get(
+        import requests
+    except ModuleNotFoundError as exc:
+        if exc.name != "requests":
+            raise
+        raise RuntimeError("IP lookups require the requests package.") from exc
+
+    try:
+        with requests.get(
             url,
             allow_redirects=True,
             timeout=(min(timeout, 5), max(timeout, 10)),
             headers=headers,
-        )
-        response.raise_for_status()
-        return response.text.strip()
-    except requests.Timeout:
-        print(
-            CLIStyle.color("\nError: Request timed out", CLIStyle.COLORS["ERROR"]),
-            file=sys.stderr,
-        )
-        print(
-            CLIStyle.color(
-                "Please check your network connection or try again later",
-                CLIStyle.COLORS["WARNING"],
-            ),
-            file=sys.stderr,
-        )
-        exit(1)
-    except requests.RequestException as e:
-        print(
-            CLIStyle.color(
-                f"\nError requesting API: {str(e)}", CLIStyle.COLORS["ERROR"]
-            ),
-            file=sys.stderr,
-        )
-        print(
-            CLIStyle.color(
-                "Please make sure requests is installed and network is accessible",
-                CLIStyle.COLORS["WARNING"],
-            ),
-            file=sys.stderr,
-        )
-        exit(1)
+        ) as response:
+            response.raise_for_status()
+            return response.text.strip()
+    except requests.Timeout as exc:
+        raise RuntimeError(
+            "Request timed out. Check your connection or retry later."
+        ) from exc
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Error requesting API: {exc}") from exc
 
 
 class IPProvider:
@@ -942,7 +1007,9 @@ def output_lookup_report(fields: dict, output_format: str) -> None:
     print(CLIStyle.color(buffer.getvalue(), 0), end="")
 
 
-def format_dict(data: dict, indent=0, exclude_keys=None):
+def format_dict(
+    data: dict, indent: int = 0, exclude_keys: list[str] | None = None
+) -> None:
     """Format dictionary output"""
     if exclude_keys is None:
         exclude_keys = []
@@ -980,7 +1047,7 @@ def check_ip_and_return_str(ip: str, report_to_stderr: bool = False) -> str:
         str: Extracted valid IP address
 
     Raises:
-        AssertionError: When no valid IP address is found
+        ValueError: When no valid IP address is found
     """
     ip_match = re.search(r"\d+\.\d+\.\d+\.\d+", ip)
     if ip_match:
@@ -991,20 +1058,22 @@ def check_ip_and_return_str(ip: str, report_to_stderr: bool = False) -> str:
 
     try:
         resolved_ip = socket.gethostbyname(domain)
+        stream = sys.stderr if report_to_stderr else sys.stdout
         print(
             CLIStyle.color(
-                f"Resolved {domain} -> {resolved_ip}", CLIStyle.COLORS["WARNING"]
+                f"Resolved {domain} -> {resolved_ip}",
+                CLIStyle.COLORS["WARNING"],
+                stream,
             ),
-            file=sys.stderr if report_to_stderr else sys.stdout,
+            file=stream,
         )
         return resolved_ip
-    except socket.gaierror:
-        raise AssertionError(f"Cannot resolve domain or find valid IP: {domain}")
+    except socket.gaierror as exc:
+        raise ValueError(f"Cannot resolve domain or find valid IP: {domain}") from exc
 
 
-def main() -> int:
+def _run() -> int:
     """Dispatch IP information lookups or the optional route trace."""
-    script_name = os.path.basename(sys.argv[0])
     providers: dict[str, IPProvider] = {
         "freeipapi": FreeIPAPIProvider(),
         "cip": CIPProvider(),
@@ -1032,10 +1101,8 @@ def main() -> int:
     ]
 
     notes = [
-        "Shows IP address information",
         "Available location details depend on the selected provider",
         "FreeIPAPI can include geographical coordinates and timezone information",
-        "Use position argument for specific IP lookup",
         "Trace mode requires traceroute on Unix/macOS or tracert on Windows",
         "Windows tracing uses ICMP with 3 probes per hop; TCP tracing requires Linux",
         "Trace mode does not query IP location APIs or reverse DNS",
@@ -1047,55 +1114,51 @@ def main() -> int:
     ]
 
     ap = ColoredArgumentParser(
-        description="IP Address Lookup and Explained Route Trace",
-        formatter_class=ColoredHelpFormatter,
-        epilog=create_example_text(script_name, examples, notes),
+        title="IP status",
+        description="Look up IP address information or trace a route to a host.",
+        synopsis="[options] [IP] | --trace TARGET [options]",
+        no_args="Look up your public IP address using FreeIPAPI.",
+        examples=tuple(examples),
+        notes=tuple(notes),
     )
 
     ap.add_argument(
         "ip",
         nargs="?",
         type=str,
-        metavar=CLIStyle.color("IP", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color("Specify IP address to lookup", CLIStyle.COLORS["CONTENT"]),
+        metavar="IP",
+        help="Look up this IP address",
     )
-    ap.add_argument(
+    lookup = ap.add_argument_group("IP lookup")
+    lookup.add_argument(
         "--api",
         choices=tuple(providers),
-        help=CLIStyle.color(
-            "Select the IP lookup provider (default: freeipapi)",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Select the IP lookup provider (default: freeipapi)",
     )
-    ap.add_argument(
+    lookup.add_argument(
         "-c",
         "--cmd",
         action="store_true",
-        help=CLIStyle.color(
-            "Show corresponding request URL", CLIStyle.COLORS["CONTENT"]
-        ),
+        help="Show corresponding request URL",
     )
-    ap.add_argument(
+    output = ap.add_argument_group("Output")
+    output.add_argument(
         "-f",
         "--format",
         choices=["text", "json", "csv"],
         default="text",
-        help=CLIStyle.color(
-            "Specify output format (default: text)", CLIStyle.COLORS["CONTENT"]
-        ),
+        help="Specify output format (default: text)",
     )
-    ap.add_argument(
+    lookup.add_argument(
         "-t",
         "--timeout",
         type=int,
         default=5,
-        metavar=CLIStyle.color("SECONDS", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color(
-            "Set request timeout (default: 5s)", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="SECONDS",
+        help="Set request timeout (default: 5s)",
     )
 
-    trace_group = ap.add_argument_group("Route Trace Options")
+    trace_group = ap.add_argument_group("Route trace")
     options = [
         (
             ("--trace",),
@@ -1161,11 +1224,6 @@ def main() -> int:
         ),
     ]
     for names, settings in options:
-        settings["help"] = CLIStyle.color(settings["help"], CLIStyle.COLORS["CONTENT"])
-        if "metavar" in settings:
-            settings["metavar"] = CLIStyle.color(
-                settings["metavar"], CLIStyle.COLORS["CONTENT"]
-            )
         trace_group.add_argument(*names, **settings)
     family_group = trace_group.add_mutually_exclusive_group()
     family_group.add_argument(
@@ -1173,22 +1231,19 @@ def main() -> int:
         dest="ip_version",
         action="store_const",
         const=4,
-        help=CLIStyle.color("Use IPv4 in trace mode", CLIStyle.COLORS["CONTENT"]),
+        help="Use IPv4 in trace mode",
     )
     family_group.add_argument(
         "-6",
         dest="ip_version",
         action="store_const",
         const=6,
-        help=CLIStyle.color("Use IPv6 in trace mode", CLIStyle.COLORS["CONTENT"]),
+        help="Use IPv6 in trace mode",
     )
-    ap.add_argument(
+    output.add_argument(
         "--log",
         action="store_true",
-        help=CLIStyle.color(
-            "Write debug details and raw trace output to stderr",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Write debug details and raw trace output to stderr",
     )
     namespace = ap.parse_args()
     logging.basicConfig(
@@ -1235,6 +1290,8 @@ def main() -> int:
     args = vars(namespace)
     provider = providers[args["api"] or "freeipapi"]
 
+    if not args["cmd"] and args["timeout"] <= 0:
+        ap.error("--timeout must be positive")
     if args["ip"]:
         args["ip"] = check_ip_and_return_str(
             args["ip"], report_to_stderr=args["format"] != "text"
@@ -1257,24 +1314,37 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
+def main() -> int:
+    """Map operational failures and cancellation to CLI exit codes."""
     try:
-        sys.exit(main())
+        return _run()
     except KeyboardInterrupt:
         print(
-            CLIStyle.color("\nOperation cancelled by user", CLIStyle.COLORS["ERROR"]),
+            CLIStyle.color(
+                "\nOperation cancelled by user", CLIStyle.COLORS["ERROR"], sys.stderr
+            ),
             file=sys.stderr,
         )
-        sys.exit(130)
+        return 130
     except FileNotFoundError as e:
         print(
-            CLIStyle.color(f"\nError: {e}", CLIStyle.COLORS["ERROR"]), file=sys.stderr
+            CLIStyle.color(f"\nError: {e}", CLIStyle.COLORS["ERROR"], sys.stderr),
+            file=sys.stderr,
         )
-        sys.exit(1)
+        return 1
     except Exception as e:
         logging.debug("Operation failed", exc_info=True)
         print(
-            CLIStyle.color(f"\nError: {str(e)}", CLIStyle.COLORS["ERROR"]),
+            CLIStyle.color(f"\nError: {str(e)}", CLIStyle.COLORS["ERROR"], sys.stderr),
             file=sys.stderr,
         )
-        sys.exit(1)
+        return 1
+
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        from colorama import init as colorama_init
+
+        colorama_init(autoreset=True)
+
+    raise SystemExit(main())

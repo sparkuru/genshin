@@ -5,15 +5,15 @@ import argparse
 import base64
 import binascii
 import hashlib
+import os
 import re
+import shutil
 import sys
+import textwrap
 import traceback
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence, TextIO
 from urllib.parse import quote_plus, unquote_plus
-
-
-DEBUG_MODE = False
 
 
 class CLIStyle:
@@ -29,8 +29,12 @@ class CLIStyle:
     }
 
     @staticmethod
-    def color(text: str = "", color: int = COLORS["CONTENT"]) -> str:
+    def color(text: str = "", color: int = COLORS["CONTENT"], *, stream: TextIO | None = None) -> str:
         """Return text wrapped in the configured ANSI color."""
+        if stream is None:
+            stream = sys.stdout
+        if not stream.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return text
         color_table = {
             0: "{}",
             1: "\033[1;30m{}\033[0m",
@@ -51,105 +55,139 @@ class CLIStyle:
         return prefix.encode("ascii") + data + suffix.encode("ascii")
 
 
-class ColoredHelpFormatter(argparse.RawDescriptionHelpFormatter):
-    """Help formatter with semantic colors for actions and descriptions."""
-
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        """Format an action using the shared CLI colors."""
-        if not action.option_strings:
-            metavar = self._metavar_formatter(action, action.dest)(1)[0]
-            return CLIStyle.color(metavar, CLIStyle.COLORS["SUB_TITLE"])
-
-        if action.nargs == 0:
-            return ", ".join(
-                CLIStyle.color(option, CLIStyle.COLORS["SUB_TITLE"])
-                for option in action.option_strings
-            )
-
-        args_string = self._format_args(action, action.dest.upper())
-        return ", ".join(
-            CLIStyle.color(
-                f"{option} {args_string}", CLIStyle.COLORS["SUB_TITLE"]
-            )
-            for option in action.option_strings
-        )
-
-    def _format_action(self, action: argparse.Action) -> str:
-        """Color help descriptions that do not already contain ANSI codes."""
-        original_help = action.help
-        if original_help and "\033[" not in original_help:
-            action.help = CLIStyle.color(original_help, CLIStyle.COLORS["CONTENT"])
-        try:
-            return super()._format_action(action)
-        finally:
-            action.help = original_help
-
-
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Argument parser with colorized headings and help sections."""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def _colorize_usage_block(self, match: re.Match[str]) -> str:
-        """Color command options and metavariables in one usage block."""
-        usage_text = match.group(0)
-        option_strings = sorted(
-            {
-                option
-                for action in self._actions
-                for option in action.option_strings
-            },
-            key=len,
-            reverse=True,
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
+
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
+
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
         )
-        for option in option_strings:
-            pattern = re.compile(
-                rf"(?<![A-Za-z0-9_-]){re.escape(option)}(?![A-Za-z0-9_-])"
-            )
-            usage_text = pattern.sub(
-                CLIStyle.color(option, CLIStyle.COLORS["SUB_TITLE"]), usage_text
-            )
-        for metavar in ("FUNCTION", "TEXT", "PATH"):
-            usage_text = re.sub(
-                rf"(?<![A-Za-z0-9_]){metavar}(?![A-Za-z0-9_])",
-                CLIStyle.color(metavar, CLIStyle.COLORS["SUB_TITLE"]),
-                usage_text,
-            )
-        return usage_text
 
-    def format_help(self) -> str:
-        """Return help text with semantic color roles."""
-        formatter = self._get_formatter()
-        if self.description:
-            formatter.add_text(CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"]))
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-        formatter.add_text(
-            CLIStyle.color("\nOptional Arguments:", CLIStyle.COLORS["TITLE"])
-        )
-        for action_group in self._action_groups:
-            formatter.start_section(
-                CLIStyle.color(action_group.title, CLIStyle.COLORS["TITLE"])
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
             )
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
-        if self.epilog:
-            formatter.add_text(self.epilog)
-        help_text = formatter.format_help()
-        usage_pattern = re.compile(r"(?m)^usage:.*(?:\n[ \t]+.*)*")
-        return usage_pattern.sub(self._colorize_usage_block, help_text)
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
 
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
 
-def create_example_text(
-    script_name: str, examples: list[tuple[str, str]], notes: list[str] | None = None
-) -> str:
-    """Create a colorized examples block for parser help."""
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-    for description, command in examples:
-        text += f"\n  {CLIStyle.color(f'# {description}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += f"\n  {CLIStyle.color(f'{script_name} {command}', CLIStyle.COLORS['CONTENT'])}\n"
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
-    return text
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 def read_input(value: str | None, file_path: str | None) -> bytes:
@@ -283,7 +321,7 @@ def write_output(
         message = f"Saved output to: {output_path}\n"
         sys.stdout.write(message if plain else CLIStyle.color(message, CLIStyle.COLORS["CONTENT"]))
         return
-    if plain:
+    if plain or not sys.stdout.isatty():
         output_data = data
     elif is_hash:
         output_data = colorize_hash_output(data)
@@ -317,7 +355,7 @@ def add_input_arguments(parser: argparse.ArgumentParser) -> None:
         "-p",
         "--plain",
         action="store_true",
-        help="Do not add ANSI colors to standard output.",
+        help="Disable terminal colors. Redirected output is always plain.",
     )
 
 
@@ -343,75 +381,74 @@ def add_direction_arguments(parser: argparse.ArgumentParser) -> None:
 
 def create_parser() -> argparse.ArgumentParser:
     """Create the command-line parser and all supported subcommands."""
-    script_name = Path(sys.argv[0]).name
     parser = ColoredArgumentParser(
-        description="Universal encoder, decoder, and hash calculator.",
-        formatter_class=ColoredHelpFormatter,
-        epilog=create_example_text(
-            script_name,
-            [
-                ("Encode text", "base64 'hello world'"),
-                ("Hash a file", "hash --file archive.tar.gz"),
-            ],
-            ["Run FUNCTION --help to view command-specific options."],
+        title="EZ Encoder",
+        description="Encode, decode or hash text and files.",
+        synopsis="[--log] FUNCTION ...",
+        no_args="Show this help and exit.",
+        examples=(
+            ("Encode text", "base64 'hello world'"),
+            ("Hash a file", "hash --file archive.tar.gz"),
         ),
+        notes=("Run FUNCTION --help to view command-specific options.",),
     )
     parser.add_argument(
-        "--log",
-        action="store_true",
-        help="Show tracebacks for unexpected errors.",
+        "--log", action="store_true", help="Show tracebacks for unexpected errors."
     )
     subparsers = parser.add_subparsers(
-        dest="function",
-        required=True,
-        metavar="FUNCTION",
-        parser_class=ColoredArgumentParser,
-        title="Functions",
-        description=CLIStyle.color("Available operations:", CLIStyle.COLORS["CONTENT"]),
+        dest="function", required=True, metavar="FUNCTION"
     )
+    synopsis = "[options] (TEXT | -f PATH)"
 
-    for name, description, examples in (
+    for name, description, examples, hint in (
         (
             "base64",
-            "Automatically encode plain data or decode canonical Base64.",
-            [("Encode text", "base64 'hello world'"), ("Decode to a file", "base64 SGVsbG8= -o hello.txt")],
+            "Encode data or decode canonical Base64 automatically.",
+            [
+                ("Encode text", "'hello world'"),
+                ("Decode to a file", "SGVsbG8= -o hello.txt"),
+            ],
+            "Use --encode or --decode when input is ambiguous.",
         ),
         (
             "urlencode",
-            "Encode text for a URL; auto-decodes percent-encoded input.",
-            [("Encode a query", "urlencode 'name=Ada Lovelace'")],
+            "Encode URL components or automatically decode percent-encoded input.",
+            [("Encode a query", "'name=Ada Lovelace'")],
+            "Use --encode for literal percent escapes. Only urldecode accepts --decode.",
         ),
         (
             "urldecode",
-            "Decode percent-encoded text; auto-encodes ordinary input.",
-            [("Decode a query", "urldecode 'name%3DAda+Lovelace'")],
+            "Decode percent escapes or automatically encode ordinary text.",
+            [("Decode a query", "'name%3DAda+Lovelace'")],
+            "Use --decode to decode plus signs as spaces. Only urlencode accepts --encode.",
         ),
         (
             "unicode",
-            "Encode non-ASCII text or decode Unicode escape sequences.",
-            [("Encode text", "unicode 'Hello, world'"), ("Decode escapes", r"unicode '\\u4f60\\u597d'")],
+            "Escape non-ASCII text or decode Unicode escapes automatically.",
+            [("Encode text", "'café'"), ("Decode escapes", r"'\u4f60\u597d'")],
+            "Use --encode or --decode when input is ambiguous.",
         ),
     ):
         command_parser = subparsers.add_parser(
             name,
+            group="Encoding and decoding",
             description=description,
-            formatter_class=ColoredHelpFormatter,
-            epilog=create_example_text(script_name, examples, ["Use --encode or --decode when input is ambiguous."]),
-            help=CLIStyle.color(description, CLIStyle.COLORS["CONTENT"]),
+            help=description,
+            synopsis=synopsis,
+            examples=tuple(examples),
+            notes=(hint,),
         )
         add_input_arguments(command_parser)
         add_direction_arguments(command_parser)
 
     hash_parser = subparsers.add_parser(
         "hash",
+        group="Checksums",
         description="Calculate MD5, SHA-1, SHA-256, and SHA-512.",
-        formatter_class=ColoredHelpFormatter,
-        epilog=create_example_text(
-            script_name,
-            [("Hash text", "hash 'hello world'"), ("Hash a file", "hash --file archive.tar.gz")],
-        ),
-        help=CLIStyle.color(
-            "Calculate MD5, SHA-1, SHA-256, and SHA-512.", CLIStyle.COLORS["CONTENT"]
+        synopsis=synopsis,
+        examples=(
+            ("Hash text", "'hello world'"),
+            ("Hash a file", "--file archive.tar.gz"),
         ),
     )
     add_input_arguments(hash_parser)
@@ -438,14 +475,12 @@ def run_command(arguments: argparse.Namespace) -> bytes:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse arguments, run the selected operation, and write the result."""
-    global DEBUG_MODE
     parser = create_parser()
     command_arguments = list(sys.argv[1:] if argv is None else argv)
     if not command_arguments:
         parser.print_help()
         return 0
     arguments = parser.parse_args(command_arguments)
-    DEBUG_MODE = arguments.log
     try:
         output_data = run_command(arguments)
         write_output(
@@ -455,15 +490,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments.function == "hash",
         )
     except FileNotFoundError as error:
-        sys.stderr.write(CLIStyle.color(f"Error: File not found: {error.filename}\n", CLIStyle.COLORS["ERROR"]))
+        sys.stderr.write(CLIStyle.color(f"Error: File not found: {error.filename}\n", CLIStyle.COLORS["ERROR"], stream=sys.stderr))
         return 1
-    except (UnicodeError, ValueError) as error:
-        sys.stderr.write(CLIStyle.color(f"Error: {error}\n", CLIStyle.COLORS["ERROR"]))
+    except (OSError, ValueError) as error:
+        sys.stderr.write(CLIStyle.color(f"Error: {error}\n", CLIStyle.COLORS["ERROR"], stream=sys.stderr))
         return 1
     except Exception as error:
-        if DEBUG_MODE:
+        if arguments.log:
             traceback.print_exc()
-        sys.stderr.write(CLIStyle.color(f"Error: {error}\n", CLIStyle.COLORS["ERROR"]))
+        sys.stderr.write(CLIStyle.color(f"Error: {error}\n", CLIStyle.COLORS["ERROR"], stream=sys.stderr))
         return 1
     return 0
 

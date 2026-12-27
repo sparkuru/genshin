@@ -1,5 +1,4 @@
 # -*- coding: utf-8 -*-
-# pip install argparse
 """
 VF stores frequently used directories and prints a selected path so a shell
 wrapper can change into it.
@@ -10,14 +9,14 @@ The name vf comes from the keys next to cd on a QWERTY keyboard.
 import argparse
 import json
 import os
+import shutil
+import stat
 import sys
+import textwrap
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, TextIO
-
-if sys.platform == "win32":
-    from colorama import init as colorama_init
-
-    colorama_init(autoreset=True)
 
 VERSION = "1.2.0"
 CONFIG_VERSION = 2
@@ -49,6 +48,7 @@ else:
 class CLIStyle:
     """CLI tool unified style config."""
 
+    plain = False
     COLORS = {
         "TITLE": 7,
         "SUB_TITLE": 2,
@@ -76,9 +76,14 @@ class CLIStyle:
             8: "\033[1;37m{}\033[0m",
         }
         text_value = str(text)
-        return color_table[color_code].format(
-            clean_path(text_value) if os.path.sep in text_value else text_value
-        )
+        if os.path.sep in text_value:
+            text_value = clean_path(text_value)
+        if (
+            CLIStyle.plain or not sys.stdout.isatty()
+            or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb"
+        ):
+            return text_value
+        return color_table[color_code].format(text_value)
 
 
 def color(text: object = "", color_code: int = 0) -> str:
@@ -157,33 +162,24 @@ def alias_query_text(target: str) -> str:
 class PathManager:
     """Path Manager - Handles storage, deletion and display of paths."""
 
-    def __init__(self, config_file: str):
+    def __init__(self, config_file: str) -> None:
         """Initialize the path manager."""
         self.config_file = config_file
         self.entries = self.load_entries()
 
     def load_entries(self) -> list[PathEntry]:
         """Load path entries from config file."""
-        if not os.path.exists(self.config_file):
-            self.entries = []
-            self.save_entries()
-            return []
-
         try:
             with open(self.config_file, "r", encoding="utf-8") as file:
                 data = json.load(file)
-        except json.JSONDecodeError:
-            print(
-                color(
-                    f"Config file corrupted: {self.config_file}",
-                    CLIStyle.COLORS["ERROR"],
-                ),
-                file=sys.stderr,
-            )
-            print(color("Creating new config file...", CLIStyle.COLORS["WARNING"]))
+        except FileNotFoundError:
             self.entries = []
             self.save_entries()
             return []
+        except json.JSONDecodeError as error:
+            raise ValueError(
+                f"Invalid JSON in {self.config_file} at line {error.lineno}"
+            ) from error
 
         return self.parse_config_data(data)
 
@@ -197,25 +193,11 @@ class PathManager:
             ]
 
         if not isinstance(data, dict):
-            print(
-                color(
-                    f"Invalid config file format: {self.config_file}",
-                    CLIStyle.COLORS["ERROR"],
-                ),
-                file=sys.stderr,
-            )
-            return []
+            raise ValueError(f"Invalid config file format: {self.config_file}")
 
-        paths = data.get("paths", [])
+        paths = data.get("paths")
         if not isinstance(paths, list):
-            print(
-                color(
-                    f"Invalid paths section: {self.config_file}",
-                    CLIStyle.COLORS["ERROR"],
-                ),
-                file=sys.stderr,
-            )
-            return []
+            raise ValueError(f"Invalid paths section: {self.config_file}")
 
         entries: list[PathEntry] = []
         for item in paths:
@@ -239,9 +221,27 @@ class PathManager:
         }
 
     def save_entries(self) -> None:
-        """Save path entries to config file."""
-        with open(self.config_file, "w", encoding="utf-8") as file:
-            json.dump(self.config_data(), file, indent=4, ensure_ascii=False)
+        """Atomically replace the config target, preserving links and mode bits."""
+        target = Path(self.config_file).resolve()
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except FileNotFoundError:
+            mode = None
+
+        temporary = NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, prefix=".vf-", delete=False
+        )
+        try:
+            with temporary as file:
+                json.dump(self.config_data(), file, indent=4, ensure_ascii=False)
+                file.flush()
+                os.fsync(file.fileno())
+            if mode is not None:
+                os.chmod(temporary.name, mode)
+            os.replace(temporary.name, target)
+        except BaseException:
+            Path(temporary.name).unlink(missing_ok=True)
+            raise
 
     def find_alias_index(self, alias: str) -> int | None:
         """Find an entry index by alias."""
@@ -568,96 +568,145 @@ class PathManager:
 
 
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Argument parser with colored help output."""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest)(1)
-            return metavar
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
 
-        parts = []
-        if action.nargs == 0:
-            parts.extend(
-                color(option_string, CLIStyle.COLORS["SUB_TITLE"])
-                for option_string in action.option_strings
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
+
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
+        )
+
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
             )
-        else:
-            args_string = self._format_args(action, action.dest.upper())
-            for option_string in action.option_strings:
-                parts.append(
-                    color(
-                        f"{option_string} {args_string}",
-                        CLIStyle.COLORS["SUB_TITLE"],
-                    )
-                )
-        return ", ".join(parts)
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
 
-    def format_help(self) -> str:
-        formatter = self._get_formatter()
-        if self.description:
-            formatter.add_text(color(self.description, CLIStyle.COLORS["TITLE"]))
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-        formatter.add_text(color("\nOptions:", CLIStyle.COLORS["TITLE"]))
-        for action_group in self._action_groups:
-            formatter.start_section(action_group.title)
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
-        if self.epilog:
-            formatter.add_text(self.epilog)
-        return formatter.format_help()
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
 
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
 
-def create_example_text(script_name: str) -> str:
-    """Create formatted example text for help menu."""
-    examples = [
-        ("List all paths", ""),
-        ("List all paths explicitly", "list"),
-        ("List all paths with alias command", "ls"),
-        ("Add path", "add /path/to/sw"),
-        ("Add path with alias", "add /tmp/tmp -a workspace"),
-        ("Remove path by number", "rm 2"),
-        ("Remove path by alias", "remove workspace"),
-        ("Show all paths explicitly", "show"),
-        ("Show raw path by number", "show 1"),
-        ("Show raw path by alias", "s workspace"),
-        ("Show raw path by alias shorthand", "workspace"),
-        ("Resolve a unique alias substring", "work?"),
-        ("List matching aliases", "list wo?"),
-        ("Clean missing paths", "clean"),
-        ("Move path number 4 to position 1", "move 4 1"),
-        ("Show config file path", "config"),
-        ("Dump config JSON", "dump"),
-    ]
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
 
-    notes = [
-        "If the first argument is not a command, it is treated as show TARGET.",
-        "show/s without TARGET lists all stored paths.",
-        "show/s prints only the resolved path, suitable for command substitution.",
-        "Targets can be an existing path number, alias, or alias substring ending with '?'.",
-        "Alias queries auto-resolve only when exactly one alias matches.",
-        "Alias names cannot be commands, numeric, start with '-', contain '?', or contain path separators.",
-    ]
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
 
-    text = f"\n{color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-    for desc, cmd in examples:
-        text += f"\n  {color(f'# {desc}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += f"\n  {color(f'{script_name} {cmd}'.rstrip(), CLIStyle.COLORS['CONTENT'])}\n"
-
-    text += f"\n{color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-    for note in notes:
-        text += f"\n  {color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
-
-    return text
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 def add_target_argument(parser: argparse.ArgumentParser, required: bool = True) -> None:
     """Add common target argument."""
     argument_options: dict[str, Any] = {
-        "metavar": color("TARGET", CLIStyle.COLORS["WARNING"]),
-        "help": color(
-            "Existing path number, alias, or alias query ending with '?'",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        "metavar": "TARGET",
+        "help": "Existing path number, alias, or alias query ending with '?'",
     }
     if not required:
         argument_options["nargs"] = "?"
@@ -669,26 +718,47 @@ def add_target_argument(parser: argparse.ArgumentParser, required: bool = True) 
 def create_parser() -> argparse.ArgumentParser:
     """Create command line parser."""
     script_name = os.path.basename(sys.argv[0])
+    show_notes = (
+        "show or s without TARGET lists all stored paths.",
+        "With TARGET, show writes only the resolved path to stdout and sends diagnostics to stderr.",
+        "Quote queries ending in '?'. Exactly one alias must match the substring.",
+    )
+    alias_rules = "Aliases cannot be commands or numbers, start with '-', or contain '?' or path separators."
     parser = ColoredArgumentParser(
-        description="VF - Path Manager, store and quickly access common paths",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(script_name),
+        prog=script_name,
+        title=f"VF {VERSION}",
+        description="Save directory shortcuts and resolve them for shell use.",
+        synopsis="[options] [COMMAND ...] | TARGET",
+        no_args="List all stored paths.",
+        examples=(
+            ("List stored paths", "ls"),
+            ("Save the current directory", "add -a workspace"),
+            ("Print a path by number", "show 1"),
+            ("Resolve an alias directly", "workspace"),
+            ("Resolve a unique alias substring", "'work?'"),
+        ),
+        notes=(
+            "A non-command TARGET as the first argument means show TARGET.",
+            *show_notes,
+            alias_rules,
+        ),
     )
     parser.add_argument(
         "-p",
         "--plain",
         action="store_true",
-        help=color("Do not color human-readable output", CLIStyle.COLORS["CONTENT"]),
+        help="Do not color human-readable output",
     )
     parser.add_argument(
         "-v",
         "--version",
         action="version",
         version=f"%(prog)s {VERSION}",
-        help=color("Show program version", CLIStyle.COLORS["CONTENT"]),
+        help="Show program version",
     )
 
     subparsers = parser.add_subparsers(
+        prog=parser.prog,
         dest="command",
         metavar="{list|ls|l,add,rm|remove,show|s,clean,move,config,dump}",
         help="Commands",
@@ -697,91 +767,105 @@ def create_parser() -> argparse.ArgumentParser:
     list_parser = subparsers.add_parser(
         "list",
         aliases=["ls", "l"],
-        help=color("List stored paths", CLIStyle.COLORS["CONTENT"]),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        group="Find paths",
+        description="List saved directories or look up one entry.",
+        synopsis="[TARGET]",
+        examples=(("List every entry", ""), ("Find an alias by substring", "'work?'")),
     )
     list_parser.add_argument(
         "target",
         nargs="?",
         default=None,
-        metavar=color("TARGET", CLIStyle.COLORS["WARNING"]),
-        help=color(
-            "Optional path number, alias, or alias query ending with '?'",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        metavar="TARGET",
+        help="Optional path number, alias, or alias query ending with '?'",
     )
 
     add_parser = subparsers.add_parser(
         "add",
-        help=color("Add a path", CLIStyle.COLORS["CONTENT"]),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        group="Manage paths",
+        description="Save a directory with an optional alias.",
+        synopsis="[options] [PATH]",
+        examples=(("Save the current directory", "-a workspace"),),
+        notes=(alias_rules,),
     )
     add_parser.add_argument(
         "path",
         nargs="?",
         default=os.getcwd(),
-        metavar=color("PATH", CLIStyle.COLORS["WARNING"]),
-        help=color(
-            "Path to add, default is current directory", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="PATH",
+        help="Path to add, default is current directory",
     )
     add_parser.add_argument(
         "-a",
         "--alias",
-        metavar=color("NAME", CLIStyle.COLORS["WARNING"]),
-        help=color("Alias to assign to this path", CLIStyle.COLORS["CONTENT"]),
+        metavar="NAME",
+        help="Alias to assign to this path",
     )
 
     remove_parser = subparsers.add_parser(
         "rm",
         aliases=["remove"],
-        help=color("Remove a stored path", CLIStyle.COLORS["CONTENT"]),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        group="Manage paths",
+        description="Remove an entry from the list without deleting the directory.",
+        synopsis="TARGET",
+        examples=(("Remove the second entry", "2"),),
+        notes=("You can also supply a stored path such as ./docs.",),
     )
     add_target_argument(remove_parser)
 
     show_parser = subparsers.add_parser(
         "show",
         aliases=["s"],
-        help=color("Print a resolved path", CLIStyle.COLORS["CONTENT"]),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        group="Find paths",
+        description="Print a resolved path for shell use or list all entries.",
+        synopsis="[TARGET]",
+        examples=(("Resolve a path number", "1"), ("Resolve an alias", "workspace")),
+        notes=show_notes,
     )
     add_target_argument(show_parser, required=False)
 
     clean_parser = subparsers.add_parser(
         "clean",
-        help=color("Remove missing paths", CLIStyle.COLORS["CONTENT"]),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        group="Manage paths",
+        description="Remove entries for missing directories.",
+        synopsis="",
+        examples=(("Remove stale entries", ""),),
     )
     clean_parser.set_defaults(command="clean")
 
     move_parser = subparsers.add_parser(
         "move",
-        help=color("Move a path to another position", CLIStyle.COLORS["CONTENT"]),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        group="Manage paths",
+        description="Move a saved path to another list position.",
+        synopsis="FROM TO",
+        examples=(("Move the fourth entry to the top", "4 1"),),
     )
     move_parser.add_argument(
         "from_num",
         type=int,
-        metavar=color("FROM", CLIStyle.COLORS["WARNING"]),
-        help=color("Source path number", CLIStyle.COLORS["CONTENT"]),
+        metavar="FROM",
+        help="Source path number",
     )
     move_parser.add_argument(
         "to_num",
         type=int,
-        metavar=color("TO", CLIStyle.COLORS["WARNING"]),
-        help=color("Target path number", CLIStyle.COLORS["CONTENT"]),
+        metavar="TO",
+        help="Target path number",
     )
 
     subparsers.add_parser(
         "config",
-        help=color("Show config file path", CLIStyle.COLORS["CONTENT"]),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        group="Configuration",
+        description="Print the configuration file path.",
+        synopsis="",
+        examples=(("Locate the configuration file", ""),),
     )
     subparsers.add_parser(
         "dump",
-        help=color("Dump config JSON", CLIStyle.COLORS["CONTENT"]),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        group="Configuration",
+        description="Print the configuration as JSON.",
+        synopsis="",
+        examples=(("Inspect the saved configuration", ""),),
     )
     return parser
 
@@ -802,6 +886,19 @@ def main() -> int:
     parser = create_parser()
     args = parser.parse_args(normalize_args_for_target_fallback(sys.argv[1:]))
 
+    previous_plain = CLIStyle.plain
+    CLIStyle.plain = args.plain
+    try:
+        return _run_command(args)
+    except (OSError, ValueError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    finally:
+        CLIStyle.plain = previous_plain
+
+
+def _run_command(args: argparse.Namespace) -> int:
+    """Keep shell output separate from configuration errors."""
     path_color = 0 if args.plain else CLIStyle.COLORS["PATH"]
     path_manager = PathManager(CONFIG_FILE)
 
@@ -829,16 +926,23 @@ def main() -> int:
         path_manager.dump_config()
         return 0
 
-    parser.print_help()
     return 1
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        try:
+            from colorama import init as colorama_init
+        except ImportError:
+            pass
+        else:
+            colorama_init(autoreset=True)
+
     try:
         sys.exit(main())
     except KeyboardInterrupt:
-        print(color("\nOperation cancelled by user", CLIStyle.COLORS["ERROR"]))
+        print("\nOperation cancelled by user", file=sys.stderr)
         sys.exit(0)
     except Exception as e:
-        print(color(f"\nError: {str(e)}", CLIStyle.COLORS["ERROR"]))
+        print(f"\nError: {e}", file=sys.stderr)
         sys.exit(1)

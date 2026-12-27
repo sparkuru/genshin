@@ -1,19 +1,18 @@
 # -*- coding: utf-8 -*-
 # pip install argparse
 
-import os
-import sys
-import hashlib
-import base64
+from __future__ import annotations
+
 import argparse
+import base64
+import hashlib
+import os
+import shutil
 import subprocess
+import sys
+import textwrap
 from time import time
-from typing import List, Optional, Tuple
-
-if sys.platform == "win32":
-    from colorama import init as colorama_init
-
-    colorama_init(autoreset=True)
+from typing import Any, List, Optional, TextIO
 
 # Global debug level
 DEBUG_MODE = False
@@ -63,6 +62,8 @@ class CLIStyle:
     @staticmethod
     def color(text: str = "", color: int = COLORS["CONTENT"]) -> str:
         """Unified color processing function"""
+        if not sys.stdout.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return text
         color_table = {
             0: "{}",  # No color
             1: "\033[1;30m{}\033[0m",  # Black bold
@@ -74,55 +75,6 @@ class CLIStyle:
             7: "\033[1;37m{}\033[0m",  # White bold
         }
         return color_table[color].format(text)
-
-
-class ColoredArgumentParser(argparse.ArgumentParser):
-    """Unified command line argument parser"""
-
-    def _format_action_invocation(self, action):
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest)(1)
-            return metavar
-        else:
-            parts = []
-            if action.nargs == 0:
-                parts.extend(
-                    map(
-                        lambda x: CLIStyle.color(x, CLIStyle.COLORS["SUB_TITLE"]),
-                        action.option_strings,
-                    )
-                )
-            else:
-                default = action.dest.upper()
-                args_string = self._format_args(action, default)
-                for option_string in action.option_strings:
-                    parts.append(
-                        CLIStyle.color(
-                            f"{option_string} {args_string}",
-                            CLIStyle.COLORS["SUB_TITLE"],
-                        )
-                    )
-            return ", ".join(parts)
-
-    def format_help(self):
-        formatter = self._get_formatter()
-
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
-            )
-
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-
-        for action_group in self._action_groups:
-            formatter.start_section(action_group.title)
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
-
-        if self.epilog:
-            formatter.add_text(self.epilog)
-
-        return formatter.format_help()
 
 
 def debug(*args, file=None, append=True, **kwargs) -> None:
@@ -156,7 +108,7 @@ def debug(*args, file=None, append=True, **kwargs) -> None:
         with open(file, mode, encoding="utf-8") as f:
             f.write(message + "\n")
     else:
-        print(message)
+        print(message, file=sys.stderr)
 
 
 def get_system_uuid() -> str:
@@ -176,12 +128,12 @@ def get_system_uuid() -> str:
             cmd = "cat /proc/sys/kernel/random/uuid"
             uuid = subprocess.check_output(cmd, shell=True).decode().strip()
         else:
-            raise Exception("Unsupported OS")
+            raise RuntimeError("Unsupported OS")
+        if not uuid:
+            raise RuntimeError("Empty system UUID")
         return uuid
-    except Exception as e:
-        debug("Error obtaining system UUID", error=str(e))
-        print(CLIStyle.color(f"Error: {str(e)}", CLIStyle.COLORS["ERROR"]))
-        sys.exit(1)
+    except (OSError, subprocess.SubprocessError, UnicodeError, IndexError) as exc:
+        raise RuntimeError(f"Error obtaining system UUID: {exc}") from exc
 
 
 def safe_read_salt(salt_file: str) -> Optional[str]:
@@ -190,18 +142,14 @@ def safe_read_salt(salt_file: str) -> Optional[str]:
     ```python
     salt = safe_read_salt("salt.txt")
 
-    return = "abc123"  # Salt value or None if error
+    return = "abc123"  # None only for missing or empty files
     ```
     """
     try:
-        if os.path.exists(salt_file):
-            with open(salt_file, "r", encoding="utf-8") as file:
-                salt = file.read().strip()
-                if salt:
-                    return salt
-    except Exception as e:
-        debug("Error reading salt file", file=salt_file, error=str(e))
-    return None
+        with open(salt_file, "r", encoding="utf-8") as file:
+            return file.read().strip() or None
+    except FileNotFoundError:
+        return None
 
 
 def safe_write_salt(salt_file: str, salt: str) -> bool:
@@ -217,8 +165,8 @@ def safe_write_salt(salt_file: str, salt: str) -> bool:
         with open(salt_file, "w", encoding="utf-8") as file:
             file.write(salt)
         return True
-    except Exception as e:
-        debug("Error writing salt file", file=salt_file, error=str(e))
+    except (OSError, UnicodeError) as e:
+        debug("Error writing salt file", path=salt_file, error=str(e))
         return False
 
 
@@ -251,11 +199,7 @@ def get_salt(uuid: str, key: str, salt_file: str = DEFAULT_SALT_FILE) -> str:
 
     salt = generate_salt(uuid, key)
     if not safe_write_salt(salt_file, salt):
-        print(
-            CLIStyle.color(
-                "Warning: Failed to save salt file", CLIStyle.COLORS["WARNING"]
-            )
-        )
+        raise OSError(f"Failed to save salt file: {salt_file}")
     return salt
 
 
@@ -398,32 +342,132 @@ def parse_charset_presets(presets: Optional[List[str]]) -> Optional[str]:
     return dedupe_chars(chars)
 
 
-def create_example_text(
-    script_name: str, examples: List[Tuple[str, str]], notes: List[str] = None
-) -> str:
-    """
-    Create unified example text
-    ```python
-    text = create_example_text("script.py", [("desc", "cmd")], ["note"])
+class ColoredArgumentParser(argparse.ArgumentParser):
+    """Use synopsis and example suffixes relative to the current command."""
 
-    return = "Examples:\n  # desc\n  script.py cmd\n\nNotes:\n  - note"
-    ```
-    """
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        self.entries: list[tuple[str, argparse.Action]] = []
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.examples = examples
+        self.notes = notes
 
-    for desc, cmd in examples:
-        text += f"\n  {CLIStyle.color(f'# {desc}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += (
-            f"\n  {CLIStyle.color(f'{script_name} {cmd}', CLIStyle.COLORS['CONTENT'])}"
+    def add_argument(
+        self, *args: Any, group: str = "General", **kwargs: Any
+    ) -> argparse.Action:
+        """Keep the registered action with its help group."""
+        action = super().add_argument(*args, **kwargs)
+        self.entries.append((group, action))
+        return action
+
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
+
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
         )
-        text += "\n"
 
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
 
-    return text
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
+
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
+
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Arguments": {}, "Options": {}}
+        for group, action in self.entries:
+            if action.help == argparse.SUPPRESS:
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 def main() -> int:
@@ -435,115 +479,98 @@ def main() -> int:
     return = 0  # Success or non-zero for error
     ```
     """
-    script_name = os.path.basename(sys.argv[0])
-
-    # Define examples and notes
-    examples = [
-        ("Generate password with default settings", "-k mykey"),
-        ("Generate password with custom length", "-k mykey -l 20"),
-        ("Generate password with custom salt file", "-k mykey -s custom_salt.txt"),
-        ("Generate password with custom character set", "-k mykey --char abc123"),
-        ("Generate password with digits only", "-k mykey --charset 1"),
-        ("Generate password with digits and lowercase", "-k mykey --charset 1,3"),
-        (
-            "Generate password with custom character set and append",
-            "-k mykey --charset_append '!@#$%^&*'",
-        ),
-    ]
-
-    notes = [
-        "If no key is provided, current timestamp will be used",
-        "An example key combination can be: '<ip/domain[:port]/file>/<username/filename>', like '192.168.1.100:3306/root', 'file/a_7z_file.7z'",
-        "Salt file will be created if it doesn't exist",
-        "Use --log to enable debug mode for troubleshooting",
-        f"Use --charset to select default character set presets: {format_charset_preset_help()}",
-        "Use --charset_append to add additional characters to the selected or default character set",
-        "Use --must to ensure password contains specific characters",
-    ]
-
     parser = ColoredArgumentParser(
-        description=CLIStyle.color("Password Generator Tool", CLIStyle.COLORS["TITLE"]),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(script_name, examples, notes),
+        title="Password Generator",
+        description="Generate a password from a seed and a character set.",
+        synopsis="[options]",
+        no_args=f"Uses the current timestamp to generate a {DEFAULT_PASSWORD_LENGTH}-character password.",
+        examples=(
+            ("Use a key with the default settings", "-k mykey"),
+            ("Set the length", "-k mykey -l 20"),
+            ("Use a salt file", "-k mykey -s custom_salt.txt"),
+            ("Choose a custom character set", "-k mykey --char abc123"),
+            ("Use digits only", "-k mykey --charset 1"),
+            ("Combine digits and lowercase letters", "-k mykey --charset 1,3"),
+            (
+                "Add symbols and require an exclamation mark",
+                "-k mykey --charset_append '!@#$%^&*' --must '!'",
+            ),
+        ),
+        notes=(
+            "Key examples include 192.168.1.100:3306/root and file/a_7z_file.7z.",
+            "Choose either --char or --charset. Separate presets with commas or spaces.",
+            f"Presets: {format_charset_preset_help()}.",
+        ),
     )
-
     parser.add_argument(
         "-k",
         "--key",
         type=str,
-        metavar=CLIStyle.color("KEY", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color("Seed for password generation", CLIStyle.COLORS["CONTENT"]),
+        group="Generation",
+        help="Set the seed (default: current timestamp)",
     )
     parser.add_argument(
         "-l",
         "--length",
         type=int,
         default=DEFAULT_PASSWORD_LENGTH,
-        metavar=CLIStyle.color("LENGTH", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color(
-            f"Password length (default: {DEFAULT_PASSWORD_LENGTH})",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        group="Generation",
+        help="Set a positive length (default: %(default)s)",
     )
     parser.add_argument(
         "-s",
         "--salt",
         type=str,
-        default=None,
-        metavar=CLIStyle.color("SALT", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color(
-            "Specify salt file path (default: salt)", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="FILE",
+        group="Generation",
+        help="Read or create a salt file (default: none)",
     )
     parser.add_argument(
         "--char",
         type=str,
-        default=None,
-        metavar=CLIStyle.color("CHAR", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color(
-            "Specify character set for password generation", CLIStyle.COLORS["CONTENT"]
-        ),
+        metavar="CHARS",
+        group="Characters",
+        help="Set the available characters",
     )
     parser.add_argument(
         "--charset",
         nargs="+",
-        default=None,
-        metavar=CLIStyle.color("PRESET", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color(
-            f"Use default character set preset(s): {format_charset_preset_help()}",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        metavar="PRESET",
+        group="Characters",
+        help="Combine numbered presets listed below",
     )
     parser.add_argument(
         "--charset_append",
         type=str,
-        default=None,
-        metavar=CLIStyle.color("APPEND_CHARS", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color(
-            "Append additional characters to the selected or default character set",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        metavar="CHARS",
+        group="Characters",
+        help="Extend the selected or default character set",
     )
     parser.add_argument(
         "--must",
         type=str,
-        default=None,
-        metavar=CLIStyle.color("REQUIRED_CHARS", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color(
-            "Ensure password contains these characters",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        metavar="CHARS",
+        group="Characters",
+        help="Include each of these characters at least once",
     )
     parser.add_argument(
-        "--log",
-        action="store_true",
-        help=CLIStyle.color("Enable debug logging", CLIStyle.COLORS["CONTENT"]),
+        "--log", action="store_true", group="Diagnostics", help="Enable debug logging"
     )
 
     args = parser.parse_args()
+    if sys.platform == "win32":
+        from colorama import init as colorama_init
+
+        colorama_init(autoreset=True)
+
+    if args.length < 1:
+        parser.error("--length must be positive")
+    if args.must and len(set(args.must)) > args.length:
+        parser.error("--length is too short for the distinct --must characters")
 
     # Set global debug mode
     global DEBUG_MODE
+    previous_debug = DEBUG_MODE
     DEBUG_MODE = args.log
 
     try:
@@ -556,7 +583,10 @@ def main() -> int:
 
         char_set = args.char
         if args.charset:
-            char_set = parse_charset_presets(args.charset)
+            try:
+                char_set = parse_charset_presets(args.charset)
+            except ValueError as exc:
+                parser.error(str(exc))
 
         if args.charset_append:
             if char_set:
@@ -585,17 +615,17 @@ def main() -> int:
         return 0
 
     except KeyboardInterrupt:
-        print(
-            CLIStyle.color("\nOperation cancelled by user", CLIStyle.COLORS["WARNING"])
-        )
-        return 0
+        print("Operation cancelled by user", file=sys.stderr)
+        return 130
     except Exception as e:
         if DEBUG_MODE:
             import traceback
 
             traceback.print_exc()
-        print(CLIStyle.color(f"\nError: {str(e)}", CLIStyle.COLORS["ERROR"]))
+        print(f"Error: {e}", file=sys.stderr)
         return 1
+    finally:
+        DEBUG_MODE = previous_debug
 
 
 if __name__ == "__main__":

@@ -10,74 +10,161 @@ import shutil
 import stat
 import sys
 import tempfile
+import textwrap
 import traceback
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, BinaryIO
-
-try:
-    import ffmpeg
-except ImportError:
-    ffmpeg = None
-
-
-DEBUG_MODE = False
+from typing import Any, BinaryIO, TextIO
 
 
 class CLIStyle:
-    """Terminal colors shared by help and status messages."""
+    """Terminal colors for status messages."""
 
     COLORS = {"TITLE": 7, "SUB_TITLE": 2, "CONTENT": 3, "EXAMPLE": 7, "ERROR": 2}
 
     @staticmethod
-    def color(text: str, color: int = 3) -> str:
+    def color(text: str, color: int = 3, *, stream: TextIO | None = None) -> str:
         """Return text wrapped in an ANSI color."""
+        if stream is None:
+            stream = sys.stdout
+        if not stream.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return text
         return f"\033[1;3{color - 1}m{text}\033[0m" if color else text
 
 
-class ColoredHelpFormatter(argparse.RawDescriptionHelpFormatter):
-    """Color argument names and descriptions."""
-
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        """Color an argument's help invocation."""
-        return CLIStyle.color(super()._format_action_invocation(action), 2)
-
-    def _format_action(self, action: argparse.Action) -> str:
-        """Color an argument's description."""
-        original_help = action.help
-        if original_help:
-            action.help = CLIStyle.color(original_help, 3)
-        try:
-            return super()._format_action(action)
-        finally:
-            action.help = original_help
-
-
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Display colorized descriptions and section titles."""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def format_help(self) -> str:
-        """Format the parser's help with semantic colors."""
-        formatter = self._get_formatter()
-        if self.description:
-            formatter.add_text(CLIStyle.color(self.description, 7))
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-        for group in self._action_groups:
-            formatter.start_section(CLIStyle.color(group.title, 7))
-            formatter.add_arguments(group._group_actions)
-            formatter.end_section()
-        if self.epilog:
-            formatter.add_text(self.epilog)
-        return formatter.format_help()
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
 
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
 
-def examples(items: list[str], notes: list[str]) -> str:
-    """Create a colorized examples and notes block."""
-    lines = [CLIStyle.color("Examples:", 2)]
-    lines.extend(CLIStyle.color(f"  {item}", 7) for item in items)
-    lines.append(CLIStyle.color("\nNotes:", 2))
-    lines.extend(CLIStyle.color(f"  - {note}", 3) for note in notes)
-    return "\n".join(lines)
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
+        )
+
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
+
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
+
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 def parse_time(value: str) -> Decimal:
@@ -98,49 +185,80 @@ def parse_time(value: str) -> Decimal:
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the command-line parser."""
-    name = Path(sys.argv[0]).name
-    common = {"formatter_class": ColoredHelpFormatter}
     parser = ColoredArgumentParser(
+        title="FFmpeg helper",
         description="Convert video to GIF or optimize MP4 for progressive playback.",
-        epilog=examples(
-            [f"{name} gif -s 1.25 -e 3.75 input.mp4 output.gif", f"{name} mp4 moov input.mp4"],
-            ["Requires ffmpeg-python and the ffmpeg executable."],
+        synopsis="[--log] FUNCTION ...",
+        no_args="Report a missing function and exit with status 2.",
+        examples=(
+            ("Convert a video clip to GIF", "gif -s 1.25 -e 3.75 input.mp4 output.gif"),
+            ("Optimize an MP4 in place", "mp4 moov input.mp4"),
         ),
-        **common,
+        notes=("Requires ffmpeg-python and the ffmpeg executable.",),
     )
-    parser.add_argument("--log", action="store_true", help="Show the FFmpeg command and debug errors")
+    parser.add_argument(
+        "--log", action="store_true", help="Show the FFmpeg command and debug errors"
+    )
     commands = parser.add_subparsers(dest="function", metavar="FUNCTION", required=True)
     gif = commands.add_parser(
-        "gif", help="Convert video to GIF", description="Convert a video or an accurately selected interval to GIF.",
-        epilog=examples(
-            [f"{name} gif -s 00:00:01.250 -e 00:00:03.750 input.mp4 output.gif"],
-            ["Start is inclusive and end is exclusive; both are positions in the source.",
-             "GIF timing is limited by source frames and GIF's 0.01-second resolution."],
-        ), **common,
+        "gif",
+        help="Convert video to GIF",
+        group="Conversion",
+        description="Convert a video or a selected interval to GIF.",
+        synopsis="[options] SRC_FILE TARGET_FILE",
+        examples=(
+            (
+                "Select a clip using timestamps",
+                "-s 00:00:01.250 -e 3.75 in.mp4 out.gif",
+            ),
+        ),
+        notes=(
+            "Use seconds or HH:MM:SS[.fraction]. Start is inclusive and end is exclusive.",
+            "Both positions refer to the source. GIF timing depends on source frames and GIF's 0.01-second resolution.",
+        ),
     )
-    gif.add_argument("-s", "--start", type=parse_time, default=Decimal(0), metavar="TIME", help="Start position (default: 0)")
-    gif.add_argument("-e", "--end", type=parse_time, metavar="TIME", help="End position in the source")
+    gif.add_argument(
+        "-s",
+        "--start",
+        type=parse_time,
+        default=Decimal(0),
+        metavar="TIME",
+        help="Start position (default: 0)",
+    )
+    gif.add_argument(
+        "-e",
+        "--end",
+        type=parse_time,
+        metavar="TIME",
+        help="End position in the source",
+    )
     gif.add_argument("src_file", metavar="SRC_FILE", help="Input video")
     gif.add_argument("target_file", metavar="TARGET_FILE", help="New GIF file")
+    notes = (
+        "Files with moov before media data are skipped.",
+        "The source is replaced only after FFmpeg succeeds.",
+    )
     mp4 = commands.add_parser(
-        "mp4", help="Process MP4 files", description="Process MP4 files without re-encoding.",
-        epilog=examples(
-            [f"{name} mp4 moov input.mp4"],
-            ["Files with moov before media data are skipped.",
-             "The source is replaced only after FFmpeg succeeds."],
-        ), **common,
+        "mp4",
+        help="Process MP4 files",
+        group="Optimization",
+        description="Process MP4 files without re-encoding.",
+        synopsis="ACTION ...",
+        examples=(("Optimize an MP4 in place", "moov input.mp4"),),
+        notes=notes,
     )
     mp4_actions = mp4.add_subparsers(dest="mp4_action", metavar="ACTION", required=True)
     moov = mp4_actions.add_parser(
-        "moov", help="Move MP4 metadata to the front",
+        "moov",
+        help="Move MP4 metadata to the front",
         description="Move MP4 moov metadata before media data without re-encoding.",
-        epilog=examples(
-            [f"{name} mp4 moov input.mp4"],
-            ["Files with moov before media data are skipped.",
-             "The source is replaced only after FFmpeg succeeds."],
-        ), **common,
+        synopsis="MP4_FILE",
+        examples=(("Optimize an MP4 in place", "input.mp4"),),
+        notes=notes,
     )
-    moov.add_argument("src_file", metavar="MP4_FILE", help="MP4 file to update in place")
+    moov.add_argument(
+        "src_file", metavar="MP4_FILE", help="MP4 file to update in place"
+    )
     return parser
 
 
@@ -200,6 +318,9 @@ def moov_precedes_media(source: Path) -> bool:
 
 def convert(args: argparse.Namespace) -> None:
     """Convert via a temporary file and publish the result after success."""
+    if args.function == "gif" and args.end is not None and args.end <= args.start:
+        raise ValueError("End must be greater than start.")
+
     source = Path(args.src_file).resolve(strict=True)
     if not source.is_file():
         raise ValueError(f"Input is not a regular file: {source}")
@@ -207,8 +328,10 @@ def convert(args: argparse.Namespace) -> None:
     if in_place and moov_precedes_media(source):
         print(CLIStyle.color(f"Already optimized; skipped: {source}", 3))
         return
-    if ffmpeg is None:
-        raise RuntimeError("Missing ffmpeg-python; install it with: pip install ffmpeg-python")
+    try:
+        import ffmpeg
+    except ImportError as exc:
+        raise RuntimeError("Missing ffmpeg-python; install it with: pip install ffmpeg-python") from exc
     if not hasattr(ffmpeg, "input"):
         raise RuntimeError("Incorrect ffmpeg package; install ffmpeg-python, not ffmpeg.")
     if shutil.which("ffmpeg") is None:
@@ -220,9 +343,6 @@ def convert(args: argparse.Namespace) -> None:
         target = Path(args.target_file).absolute()
         if target.exists() or target.is_symlink():
             raise FileExistsError(f"Output already exists: {target}")
-    if args.function == "gif" and args.end is not None and args.end <= args.start:
-        raise ValueError("End must be greater than start.")
-
     original_stat = source.stat()
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     os.close(descriptor)
@@ -238,8 +358,8 @@ def convert(args: argparse.Namespace) -> None:
         else:
             command = ffmpeg.output(source_stream, str(temporary), format="mp4", map="0", c="copy", movflags="+faststart")
         command = command.global_args("-hide_banner", "-loglevel", "error", "-nostdin").overwrite_output()
-        if DEBUG_MODE:
-            print(CLIStyle.color(shlex.join(ffmpeg.compile(command)), 7), file=sys.stderr)
+        if args.log:
+            print(CLIStyle.color(shlex.join(ffmpeg.compile(command)), 7, stream=sys.stderr), file=sys.stderr)
         try:
             ffmpeg.run(command)
         except ffmpeg.Error as exc:
@@ -263,15 +383,15 @@ def convert(args: argparse.Namespace) -> None:
 
 def main() -> int:
     """Parse arguments and run the requested conversion."""
-    global DEBUG_MODE
     args = build_parser().parse_args()
-    DEBUG_MODE = args.log
     try:
         convert(args)
+    except KeyboardInterrupt:
+        return 130
     except Exception as exc:
-        if DEBUG_MODE:
+        if args.log:
             traceback.print_exc()
-        print(CLIStyle.color(f"Error: {exc}", 2), file=sys.stderr)
+        print(CLIStyle.color(f"Error: {exc}", 2, stream=sys.stderr), file=sys.stderr)
         return 1
     return 0
 

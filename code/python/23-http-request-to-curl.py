@@ -1,105 +1,17 @@
 # -*- coding: utf-8 -*-
 
-import sys
-import re
-import os
+from __future__ import annotations
+
 import argparse
-
-DEBUG_MODE = False
-
-class CLIStyle:
-    COLORS = {
-        "TITLE": 7,
-        "SUB_TITLE": 2,
-        "CONTENT": 3,
-        "EXAMPLE": 7,
-        "WARNING": 4,
-        "ERROR": 2,
-    }
-    
-    @staticmethod
-    def color(text: str = "", color: int = 3) -> str:
-        color_table = {
-            0: "{}",
-            1: "\033[1;30m{}\033[0m",
-            2: "\033[1;31m{}\033[0m",
-            3: "\033[1;32m{}\033[0m",
-            4: "\033[1;33m{}\033[0m",
-            5: "\033[1;34m{}\033[0m",
-            6: "\033[1;35m{}\033[0m",
-            7: "\033[1;36m{}\033[0m",
-            8: "\033[1;37m{}\033[0m",
-        }
-        return color_table[color].format(text)
+import os
+import re
+import shutil
+import sys
+import textwrap
+from typing import Any, Optional, TextIO
 
 
-class ColoredArgumentParser(argparse.ArgumentParser):
-    def _format_action_invocation(self, action):
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest)(1)
-            return metavar
-        else:
-            parts = []
-            if action.nargs == 0:
-                parts.extend(
-                    map(
-                        lambda x: CLIStyle.color(x, CLIStyle.COLORS["SUB_TITLE"]),
-                        action.option_strings,
-                    )
-                )
-            else:
-                default = action.dest.upper()
-                args_string = self._format_args(action, default)
-                for option_string in action.option_strings:
-                    parts.append(
-                        CLIStyle.color(
-                            f"{option_string} {args_string}",
-                            CLIStyle.COLORS["SUB_TITLE"],
-                        )
-                    )
-            return ", ".join(parts)
-
-    def format_help(self):
-        formatter = self._get_formatter()
-
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
-            )
-
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-
-        formatter.add_text(
-            CLIStyle.color("\nOptions:", CLIStyle.COLORS["TITLE"])
-        )
-        for action_group in self._action_groups:
-            formatter.start_section(action_group.title)
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
-
-        if self.epilog:
-            formatter.add_text(self.epilog)
-
-        return formatter.format_help()
-
-
-def create_example_text(script_name: str, examples: list, notes: list = None) -> str:
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-
-    for desc, cmd in examples:
-        text += f"\n  {CLIStyle.color(f'# {desc}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += f"\n  {CLIStyle.color(f'{script_name} {cmd}', CLIStyle.COLORS['CONTENT'])}"
-        text += "\n"
-
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
-
-    return text
-
-
-def parse_http_request(request_text: str) -> dict:
+def parse_http_request(request_text: str) -> Optional[dict]:
     """
     Parse HTTP request text into structured data
     ```python
@@ -156,7 +68,7 @@ def parse_http_request(request_text: str) -> dict:
     }
 
 
-def to_curl(parsed_request: dict, insecure: bool = False, single_line: bool = False) -> str:
+def to_curl(parsed_request: dict, insecure: bool = False, single_line: bool = False) -> Optional[str]:
     """
     Convert parsed request to curl command
     ```python
@@ -198,7 +110,7 @@ def to_curl(parsed_request: dict, insecure: bool = False, single_line: bool = Fa
         return ' \\\n  '.join(curl_parts)
 
 
-def read_input(input_file: str = None) -> str:
+def read_input(input_file: Optional[str] = None) -> str:
     """
     Read request text from file or stdin
     ```python
@@ -207,72 +119,194 @@ def read_input(input_file: str = None) -> str:
     ```
     """
     if input_file:
-        try:
-            with open(input_file, 'r', encoding='utf-8') as f:
-                return f.read()
-        except FileNotFoundError:
-            print(CLIStyle.color(f"Error: File '{input_file}' not found", CLIStyle.COLORS["ERROR"]))
-            sys.exit(1)
-        except PermissionError:
-            print(CLIStyle.color(f"Error: No permission to read '{input_file}'", CLIStyle.COLORS["ERROR"]))
-            sys.exit(1)
-    else:
-        if sys.stdin.isatty():
-            print(CLIStyle.color("Paste HTTP request below (press Ctrl+D when done):", CLIStyle.COLORS["CONTENT"]))
-        return sys.stdin.read()
+        with open(input_file, "r", encoding="utf-8") as f:
+            return f.read()
+    if sys.stdin.isatty():
+        print("Paste HTTP request below (press Ctrl+D when done):", file=sys.stderr)
+    return sys.stdin.read()
+
+
+class ColoredArgumentParser(argparse.ArgumentParser):
+    """Use synopsis and example suffixes relative to the current command."""
+
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        self.entries: list[tuple[str, argparse.Action]] = []
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.examples = examples
+        self.notes = notes
+
+    def add_argument(
+        self, *args: Any, group: str = "General", **kwargs: Any
+    ) -> argparse.Action:
+        """Keep the registered action with its help group."""
+        action = super().add_argument(*args, **kwargs)
+        self.entries.append((group, action))
+        return action
+
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
+
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
+        )
+
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
+
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
+
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Arguments": {}, "Options": {}}
+        for group, action in self.entries:
+            if action.help == argparse.SUPPRESS:
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 def main() -> int:
     script_name = os.path.basename(sys.argv[0])
-    
-    examples = [
-        ("Convert from file", "/tmp/request.txt"),
-        ("Skip SSL verification (for self-signed certs)", "-k /tmp/request.txt"),
-        ("Output as single line", "-s /tmp/request.txt"),
-        ("Combine options", "-k -s /tmp/request.txt"),
-        ("Interactive input (paste and press Ctrl+D)", ""),
-        ("Redirect from file", "< request.txt"),
-        ("Pipe from clipboard", f"(xclip -o | {script_name})"),
-    ]
-    
-    notes = [
-        "Input should be raw HTTP request (from Burp Suite, browser DevTools, etc.)",
-        "Protocol (http/https) is detected from Referer header",
-        "Use -k flag to add --insecure to curl (skip SSL verification)",
-        "Use -s flag to output single line format (default: multi-line)",
-        "When using stdin: paste content then press Ctrl+D to finish"
-    ]
-    
     parser = ColoredArgumentParser(
-        description=CLIStyle.color("Convert HTTP request to curl command", CLIStyle.COLORS["TITLE"]),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(script_name, examples, notes)
+        title="HTTP Request to curl",
+        description="Convert a raw HTTP request to a curl command.",
+        synopsis="[options] [FILE]",
+        no_args="Reads a request from stdin. Press Ctrl+D after pasting in a terminal.",
+        examples=(
+            ("Read a request file", "request.txt"),
+            (
+                "Skip certificate verification for a self-signed certificate",
+                "-k request.txt",
+            ),
+            ("Print a single line", "-s request.txt"),
+            ("Combine both flags", "-k -s request.txt"),
+            ("Paste a request and press Ctrl+D", ""),
+            ("Redirect a file to stdin", "< request.txt"),
+        ),
+        notes=(
+            "Use a raw request from Burp Suite or browser developer tools.",
+            "The Host header supplies the host. A Referer containing https selects HTTPS, otherwise HTTP is used.",
+            f"Pipe clipboard text with xclip -o | python3 {script_name}",
+        ),
     )
-    
     parser.add_argument(
         "input_file",
-        nargs='?',
-        help="Input file containing HTTP request (stdin if not provided)"
+        nargs="?",
+        metavar="FILE",
+        group="Input",
+        help="Read a raw HTTP request from a file (default: stdin)",
     )
-    
     parser.add_argument(
-        "-k", "--insecure",
+        "-k",
+        "--insecure",
         action="store_true",
-        help="Add -k flag to skip SSL certificate verification"
+        group="curl output",
+        help="Add -k to skip TLS certificate verification",
     )
-    
     parser.add_argument(
-        "-s", "--single-line",
+        "-s",
+        "--single-line",
         action="store_true",
-        help="Output curl command in single line (default: multi-line)"
+        group="curl output",
+        help="Print one line (default: multiple lines)",
     )
-    
-    parser.add_argument("--log", action="store_true", help="Enable debug logging")
-    
+    parser.add_argument(
+        "--log",
+        action="store_true",
+        group="Diagnostics",
+        help="Show a traceback on unexpected errors",
+    )
+
     args = parser.parse_args()
-    
-    global DEBUG_MODE
-    DEBUG_MODE = args.log
     
     try:
         request_text = read_input(args.input_file)
@@ -280,7 +314,7 @@ def main() -> int:
         parsed = parse_http_request(request_text)
         
         if not parsed:
-            print(CLIStyle.color("Error: Invalid request format", CLIStyle.COLORS["ERROR"]))
+            print("Error: Invalid request format", file=sys.stderr)
             return 1
         
         curl_cmd = to_curl(parsed, insecure=args.insecure, single_line=args.single_line)
@@ -289,17 +323,17 @@ def main() -> int:
             print(curl_cmd)
             return 0
         else:
-            print(CLIStyle.color("Error: Failed to convert to curl", CLIStyle.COLORS["ERROR"]))
+            print("Error: Failed to convert to curl", file=sys.stderr)
             return 1
             
     except KeyboardInterrupt:
-        print(CLIStyle.color("\nOperation cancelled by user", CLIStyle.COLORS["WARNING"]))
-        return 0
+        print("Operation cancelled by user", file=sys.stderr)
+        return 130
     except Exception as e:
-        if DEBUG_MODE:
+        if args.log:
             import traceback
             traceback.print_exc()
-        print(CLIStyle.color(f"\nError: {str(e)}", CLIStyle.COLORS["ERROR"]))
+        print(f"Error: {e}", file=sys.stderr)
         return 1
 
 

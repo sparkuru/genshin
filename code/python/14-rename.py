@@ -11,25 +11,17 @@ import inspect
 import json
 import os
 import re
+import shutil
 import signal
 import sys
+import textwrap
 import traceback
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence, TextIO
 from uuid import uuid4
-
-from rich.console import Console
-from rich.panel import Panel
-
-if sys.platform == "win32":
-    try:
-        from colorama import init as colorama_init
-    except ImportError:
-        colorama_init = None
-    if colorama_init is not None:
-        colorama_init(autoreset=True)
 
 
 DEBUG_MODE = False
@@ -122,61 +114,145 @@ class CLIStyle:
     @classmethod
     def color(cls, text: object = "", color_code: int = 0) -> str:
         """Return text wrapped in the selected ANSI color."""
+        if not sys.stdout.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return str(text)
         template = cls.COLOR_TABLE.get(color_code, cls.COLOR_TABLE[0])
         return template.format(text)
 
 
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Argument parser that keeps help output aligned with the CLI colors."""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def add_argument(self, *args: str, **kwargs: object) -> argparse.Action:
-        help_text = kwargs.get("help")
-        if isinstance(help_text, str) and help_text != argparse.SUPPRESS:
-            kwargs["help"] = CLIStyle.color(help_text, CLIStyle.COLORS["CONTENT"])
-        return super().add_argument(*args, **kwargs)
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
 
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        if not action.option_strings:
-            (metavar,) = self._metavar_formatter(action, action.dest.upper())(1)
-            return CLIStyle.color(metavar, CLIStyle.COLORS["CONTENT"])
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
 
-        parts = []
-        if action.nargs == 0:
-            parts.extend(
-                CLIStyle.color(option, CLIStyle.COLORS["SUB_TITLE"])
-                for option in action.option_strings
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
+        )
+
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
             )
-        else:
-            metavar = action.metavar or action.dest.upper()
-            args_string = self._format_args(
-                action, CLIStyle.color(metavar, CLIStyle.COLORS["CONTENT"])
-            )
-            for option in action.option_strings:
-                parts.append(
-                    CLIStyle.color(
-                        f"{option} {args_string}", CLIStyle.COLORS["SUB_TITLE"]
-                    )
-                )
-        return ", ".join(parts)
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
 
-    def format_help(self) -> str:
-        formatter = self._get_formatter()
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
-            )
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-        for action_group in self._action_groups:
-            if not action_group._group_actions:
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
+
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
                 continue
-            formatter.start_section(
-                CLIStyle.color(action_group.title, CLIStyle.COLORS["TITLE"])
-            )
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
-        if self.epilog:
-            formatter.add_text(self.epilog)
-        return formatter.format_help()
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 class FileType:
@@ -253,7 +329,10 @@ def natural_sort_key(value: str) -> tuple[tuple[int, object], ...]:
 
 def print_status(message: str, color_code: int = CLIStyle.COLORS["CONTENT"]) -> None:
     """Print a status message with the standard CLI color."""
-    print(CLIStyle.color(message, color_code))
+    if color_code == CLIStyle.COLORS["ERROR"]:
+        print(message, file=sys.stderr)
+    else:
+        print(CLIStyle.color(message, color_code))
 
 
 def is_rename_temporary_name(name: str) -> bool:
@@ -288,7 +367,7 @@ def debug(
     )
 
     if file is None:
-        print(message, end="")
+        print(ANSI_ESCAPE.sub("", message), end="", file=sys.stderr)
         return
 
     mode = "a" if append else "w"
@@ -345,7 +424,11 @@ class FileRenamer:
         dry_run: bool = False,
         assume_yes: bool = False,
         verbose: bool = False,
+        *,
+        cleanup: ExitStack | None = None,
     ) -> None:
+        from rich.console import Console
+
         self.directory = directory.expanduser().resolve()
         self.include_dirs = include_dirs
         self.excluded_names = set(IGNORED_NAMES)
@@ -361,16 +444,19 @@ class FileRenamer:
         self.total_files = 0
         self.modified_files = 0
         self.stop_requested = False
-        self._install_signal_handler()
+        self.had_errors = False
+        self._install_signal_handler(cleanup)
         if not self._recover_transaction():
             raise RuntimeError(
                 "A previous rename transaction could not be recovered safely."
             )
 
-    def _install_signal_handler(self) -> None:
+    def _install_signal_handler(self, cleanup: ExitStack | None) -> None:
         for signal_number in (signal.SIGINT, signal.SIGTERM):
             try:
-                signal.signal(signal_number, self._signal_handler)
+                previous = signal.signal(signal_number, self._signal_handler)
+                if cleanup is not None and previous is not None:
+                    cleanup.callback(signal.signal, signal_number, previous)
             except (OSError, ValueError):
                 continue
 
@@ -1005,6 +1091,7 @@ class FileRenamer:
                     "Rename recovery journal retained for the next run.",
                     CLIStyle.COLORS["WARNING"],
                 )
+            self.had_errors = True
             print_status(f"Rename failed: {error}", CLIStyle.COLORS["ERROR"])
             return False
 
@@ -1019,6 +1106,7 @@ class FileRenamer:
         self.modified_files = 0
         changes = self._prepare_changes(pairs)
         if changes is None:
+            self.had_errors = True
             return
         if not changes:
             print_status("No files need to be renamed.", CLIStyle.COLORS["WARNING"])
@@ -1046,6 +1134,7 @@ class FileRenamer:
         """Rename matching media files while preserving their content suffix."""
         extensions = FileType.get_extensions(file_type)
         if not extensions:
+            self.had_errors = True
             print_status(f"Unknown file type: '{file_type}'", CLIStyle.COLORS["ERROR"])
             return
 
@@ -1085,6 +1174,7 @@ class FileRenamer:
     ) -> None:
         """Add or remove numeric filename prefixes."""
         if mode not in {"add", "remove"}:
+            self.had_errors = True
             print_status("Mode must be 'add' or 'remove'.", CLIStyle.COLORS["ERROR"])
             return
 
@@ -1198,6 +1288,8 @@ class FileRenamer:
 
     def interactive_rename(self, file_list: Sequence[str]) -> None:
         """Rename files one by one with pattern and per-file confirmation."""
+        from rich.panel import Panel
+
         banner = Panel(
             "[cyan]Pattern Batch Rename[/cyan]\n\n"
             "Use '>' for custom input positions.\n"
@@ -1272,6 +1364,7 @@ class FileRenamer:
 
                 changes = self._prepare_changes([(old_file, new_name)])
                 if changes is None:
+                    self.had_errors = True
                     break
                 if self.dry_run:
                     print_status(
@@ -1294,6 +1387,7 @@ class FileRenamer:
     ) -> None:
         """Replace text in selected filenames."""
         if not old_text:
+            self.had_errors = True
             print_status("Old text must not be empty.", CLIStyle.COLORS["ERROR"])
             return
         self._execute_changes(
@@ -1328,52 +1422,13 @@ class FileRenamer:
             self.console.print()
 
 
-def create_example_text(script_name: str) -> str:
-    """Build colored examples for the top-level help output."""
-    examples = [
-        ("Fast rename images and preserve extensions", "fast --type image"),
-        ("Fast rename videos", "fast --type video --width 3"),
-        ("Fast rename images and videos together", "fast --type all"),
-        ("Fast rename by modification time", "fast --type image --order time"),
-        ("Preview a prefix operation", "--dry-run prefix --width 3"),
-        ("Show each staging and committing step", "-v prefix --yes"),
-        ("Add numeric prefixes without prompting", "prefix --yes"),
-        ("Interactive pattern rename", "interactive"),
-        ("Replace text in filenames", "replace '_' '-'"),
-        ("Sort and rename files", "sort --width 3"),
-        ("Convert filenames to lowercase", "lowercase"),
-    ]
-
-    lines = [f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"]
-    for description, command in examples:
-        lines.append(
-            f"  {CLIStyle.color(f'# {description}', CLIStyle.COLORS['EXAMPLE'])}"
-        )
-        lines.append(
-            f"  {CLIStyle.color(f'{script_name} {command}', CLIStyle.COLORS['CONTENT'])}"
-        )
-        lines.append("")
-
-    lines.extend(
-        [
-            f"{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}",
-            f"  {CLIStyle.color('- Fast rename preserves suffixes by default; --extension only changes the name.', CLIStyle.COLORS['CONTENT'])}",
-            f"  {CLIStyle.color('- Fast --order name uses natural filename order; --order time uses modification time from oldest to newest.', CLIStyle.COLORS['CONTENT'])}",
-            f"  {CLIStyle.color('- All changes are previewed before confirmation.', CLIStyle.COLORS['CONTENT'])}",
-            f"  {CLIStyle.color('- --dry-run never changes files.', CLIStyle.COLORS['CONTENT'])}",
-            f"  {CLIStyle.color('- -v/--verbose shows each staging and committing step.', CLIStyle.COLORS['CONTENT'])}",
-            f"  {CLIStyle.color('- Interactive placeholders: {{name}}, {{ext}}, {{num}}, and {{regex:pattern:group}}.', CLIStyle.COLORS['CONTENT'])}",
-        ]
-    )
-    return "\n".join(lines)
-
-
 def add_runtime_options(
     parser: argparse.ArgumentParser, suppress_defaults: bool = False
 ) -> None:
     """Add options shared by the root parser and every subcommand."""
     default = argparse.SUPPRESS if suppress_defaults else False
-    parser.add_argument(
+    selection = parser.add_argument_group("File selection")
+    selection.add_argument(
         "-d",
         "--dirs",
         "--directories",
@@ -1382,7 +1437,7 @@ def add_runtime_options(
         default=default,
         help="Include directories in the rename queue.",
     )
-    parser.add_argument(
+    selection.add_argument(
         "-p",
         "--path",
         type=Path,
@@ -1390,7 +1445,7 @@ def add_runtime_options(
         metavar="DIR",
         help="Process DIR instead of the current directory.",
     )
-    parser.add_argument(
+    selection.add_argument(
         "-x",
         "--exclude",
         action="append",
@@ -1398,27 +1453,28 @@ def add_runtime_options(
         metavar="NAME",
         help="Exclude NAME; repeat the option for multiple names.",
     )
-    parser.add_argument(
+    execution = parser.add_argument_group("Preview and apply")
+    execution.add_argument(
         "--dry-run",
         action="store_true",
         default=default,
         help="Preview changes without modifying files.",
     )
-    parser.add_argument(
+    execution.add_argument(
         "-v",
         "--verbose",
         action="store_true",
         default=default,
         help="Show each staging and committing step.",
     )
-    parser.add_argument(
+    execution.add_argument(
         "-y",
         "--yes",
         action="store_true",
         default=default,
-        help="Apply changes without asking for confirmation.",
+        help="Skip the batch confirmation prompt.",
     )
-    parser.add_argument(
+    execution.add_argument(
         "--debug",
         action="store_true",
         default=default,
@@ -1429,10 +1485,24 @@ def add_runtime_options(
 def build_parser() -> ColoredArgumentParser:
     """Create the complete command-line parser."""
     script_name = Path(sys.argv[0]).name
+    confirmation = "At the batch prompt [Y/n], Enter confirms. Type n or no to cancel."
     parser = ColoredArgumentParser(
-        description="Batch file renaming tool with safe, previewable operations.",
-        epilog=create_example_text(script_name),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        prog=script_name,
+        title=f"Batch rename {VERSION}",
+        description="Preview and apply filename changes in a directory.",
+        synopsis="[options] COMMAND ...",
+        no_args="Show this help and exit.",
+        examples=(
+            ("Number images in modification order", "fast --order time"),
+            ("Preview numeric prefixes", "--dry-run prefix --width 3"),
+            ("Replace underscores with hyphens", "replace '_' '-'"),
+            ("Choose a pattern interactively", "interactive"),
+        ),
+        notes=(
+            confirmation,
+            "Interactive mode asks about each file separately.",
+            "Use --dry-run to preview changes without writing files.",
+        ),
     )
     add_runtime_options(parser)
     parser.add_argument(
@@ -1444,6 +1514,7 @@ def build_parser() -> ColoredArgumentParser:
     )
 
     subparsers = parser.add_subparsers(
+        prog=parser.prog,
         dest="command",
         metavar="COMMAND",
         parser_class=ColoredArgumentParser,
@@ -1451,32 +1522,39 @@ def build_parser() -> ColoredArgumentParser:
 
     fast_parser = subparsers.add_parser(
         "fast",
-        help="Rename supported media files sequentially.",
+        group="Number files",
         description="Rename supported media files sequentially.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        synopsis="[options]",
+        examples=(
+            ("Number images by modification time", "--type image --order time"),
+            ("Number videos with three digits", "--type video --width 3"),
+            ("Number images and videos together", "--type all"),
+        ),
+        notes=(confirmation, "Suffixes are preserved unless you supply --extension."),
     )
     add_runtime_options(fast_parser, suppress_defaults=True)
-    fast_parser.add_argument(
+    fast_options = fast_parser.add_argument_group("Fast options")
+    fast_options.add_argument(
         "-t",
         "--type",
         choices=[FileType.IMAGE, "img", FileType.VIDEO, FileType.ALL],
         default=FileType.IMAGE,
-        help="File type to process; image, img, video, or all.",
+        help="Choose image (default), img, video or all.",
     )
-    fast_parser.add_argument(
+    fast_options.add_argument(
         "--order",
         choices=["name", "time"],
         default="name",
-        help="Order: name uses natural filename order; time uses modification time from oldest to newest.",
+        help="Use name for natural order (default) or time for oldest first.",
     )
-    fast_parser.add_argument(
+    fast_options.add_argument(
         "-w",
         "--width",
         type=positive_int,
         default=None,
         help="Number width; defaults to the digits in the matching file count.",
     )
-    fast_parser.add_argument(
+    fast_options.add_argument(
         "-s",
         "--start-num",
         "--start_num",
@@ -1485,32 +1563,38 @@ def build_parser() -> ColoredArgumentParser:
         default=1,
         help="Starting number.",
     )
-    fast_parser.add_argument(
+    fast_options.add_argument(
         "-e",
         "--extension",
         type=normalize_extension,
         default=None,
-        help="Explicit target suffix; this does not convert file contents.",
+        help="Change the suffix without converting the file contents.",
     )
 
     prefix_parser = subparsers.add_parser(
         "prefix",
-        help="Add or remove numeric prefixes.",
+        group="Number files",
         description="Add or remove numeric prefixes.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        synopsis="[options]",
+        examples=(
+            ("Preview three-digit prefixes", "--dry-run --width 3"),
+            ("Remove numeric prefixes", "--mode remove"),
+        ),
+        notes=(confirmation,),
     )
     add_runtime_options(prefix_parser, suppress_defaults=True)
-    prefix_parser.add_argument(
+    prefix_options = prefix_parser.add_argument_group("Prefix options")
+    prefix_options.add_argument(
         "-w", "--width", type=positive_int, default=3, help="Number width."
     )
-    prefix_parser.add_argument(
+    prefix_options.add_argument(
         "-m",
         "--mode",
         choices=["add", "remove"],
         default="add",
-        help="Operation mode.",
+        help="Choose add (default) or remove.",
     )
-    prefix_parser.add_argument(
+    prefix_options.add_argument(
         "-s",
         "--start-num",
         "--start_num",
@@ -1523,24 +1607,35 @@ def build_parser() -> ColoredArgumentParser:
     interactive_parser = subparsers.add_parser(
         "interactive",
         aliases=["interact"],
-        help="Rename files with an interactive pattern.",
+        group="Edit names",
         description="Rename files with an interactive pattern.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        synopsis="[options]",
+        examples=(("Choose a pattern for each file", ""),),
+        notes=(
+            "Use {name}, {ext}, {num} or {regex:pattern:group} in a pattern.",
+            "Press F to edit the pattern, S to skip a file or Enter to confirm. --yes does not skip these prompts.",
+        ),
     )
     add_runtime_options(interactive_parser, suppress_defaults=True)
 
     replace_parser = subparsers.add_parser(
         "replace",
-        help="Replace text in filenames.",
+        group="Edit names",
         description="Replace text in filenames.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        synopsis="[options] OLD (NEW | --blank)",
+        examples=(
+            ("Replace underscores with hyphens", "'_' '-'"),
+            ("Delete a substring", "draft --blank"),
+        ),
+        notes=(confirmation,),
     )
     add_runtime_options(replace_parser, suppress_defaults=True)
+    replace_options = replace_parser.add_argument_group("Replace options")
     replace_parser.add_argument("old", help="Text to replace.")
     replace_parser.add_argument(
         "new", nargs="?", default=None, help="Replacement text."
     )
-    replace_parser.add_argument(
+    replace_options.add_argument(
         "--blank",
         action="store_true",
         help="Replace with an empty string.",
@@ -1548,20 +1643,25 @@ def build_parser() -> ColoredArgumentParser:
 
     sort_parser = subparsers.add_parser(
         "sort",
-        help="Sort files and add an ordered prefix.",
+        group="Number files",
         description="Sort files and add an ordered prefix.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        synopsis="[options]",
+        examples=(("Use three-digit prefixes", "--width 3"),),
+        notes=(confirmation,),
     )
     add_runtime_options(sort_parser, suppress_defaults=True)
-    sort_parser.add_argument(
+    sort_options = sort_parser.add_argument_group("Sort options")
+    sort_options.add_argument(
         "-w", "--width", type=positive_int, default=3, help="Number width."
     )
 
     lowercase_parser = subparsers.add_parser(
         "lowercase",
-        help="Convert filenames to lowercase.",
+        group="Edit names",
         description="Convert filenames to lowercase.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        synopsis="[options]",
+        examples=(("Preview lowercase names", "--dry-run"),),
+        notes=(confirmation,),
     )
     add_runtime_options(lowercase_parser, suppress_defaults=True)
 
@@ -1574,8 +1674,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.debug:
-        DEBUG_MODE = True
+    DEBUG_MODE = args.debug
+    if DEBUG_MODE:
         debug("Debug mode enabled")
 
     if args.command is None:
@@ -1596,6 +1696,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 1
 
+    with ExitStack() as cleanup:
+        return _run_command(args, directory, cleanup)
+
+
+def _run_command(args: argparse.Namespace, directory: Path, cleanup: ExitStack) -> int:
+    """Run one command and propagate validation and transaction failures."""
     renamer = FileRenamer(
         directory=directory,
         include_dirs=args.include_dirs,
@@ -1603,6 +1709,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         dry_run=args.dry_run,
         assume_yes=args.yes,
         verbose=args.verbose,
+        cleanup=cleanup,
     )
     if args.command == "fast":
         file_type = FileType.IMAGE if args.type == "img" else args.type
@@ -1619,7 +1726,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.extension,
             order=args.order,
         )
-        return 0
+        return 130 if renamer.stop_requested else int(renamer.had_errors)
 
     file_list = renamer.get_file_list()
     debug(
@@ -1649,10 +1756,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.command == "lowercase":
         renamer.lowercase_files(file_list)
 
-    return 0
+    return 130 if renamer.stop_requested else int(renamer.had_errors)
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        try:
+            from colorama import init as colorama_init
+        except ImportError:
+            pass
+        else:
+            colorama_init(autoreset=True)
+
     try:
         sys.exit(main())
     except KeyboardInterrupt:

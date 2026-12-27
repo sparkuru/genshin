@@ -3,13 +3,11 @@
 import argparse
 import os
 import re
+import shutil
 import sys
+import textwrap
 from dataclasses import dataclass, field
-
-if sys.platform == "win32":
-    from colorama import init as colorama_init
-
-    colorama_init(autoreset=True)
+from typing import Any, TextIO
 
 DEBUG_MODE = False
 INDENT_SIZE = 2
@@ -30,6 +28,8 @@ class CLIStyle:
     @staticmethod
     def color(text: str = "", color: int = COLORS["CONTENT"]) -> str:
         """Apply a semantic terminal color to text."""
+        if not sys.stdout.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return str(text)
         color_table = {
             0: "{}",
             1: "\033[1;30m{}\033[0m",
@@ -45,40 +45,138 @@ class CLIStyle:
 
 
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Argument parser with colored help output."""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        if not action.option_strings:
-            metavar = self._format_args(action, action.dest.upper())
-            return CLIStyle.color(metavar, CLIStyle.COLORS["WARNING"])
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
 
-        if action.nargs == 0:
-            return ", ".join(
-                CLIStyle.color(option, CLIStyle.COLORS["SUB_TITLE"])
-                for option in action.option_strings
-            )
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
 
-        argument = self._format_args(action, action.dest.upper())
-        return ", ".join(
-            CLIStyle.color(
-                f"{option} {argument}", CLIStyle.COLORS["SUB_TITLE"]
-            )
-            for option in action.option_strings
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
         )
 
-    def format_help(self) -> str:
-        formatter = self._get_formatter()
-        if self.description:
-            formatter.add_text(CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"]))
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-        formatter.add_text(CLIStyle.color("\nOptions:", CLIStyle.COLORS["TITLE"]))
-        for action_group in self._action_groups:
-            formatter.start_section(action_group.title)
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
-        if self.epilog:
-            formatter.add_text(self.epilog)
-        return formatter.format_help()
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
+
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
+
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 def debug(message: str) -> None:
@@ -101,28 +199,6 @@ def get_example_definition() -> str:
   tests/
     test_main.py
 """
-
-
-def create_example_text(script_name: str) -> str:
-    """Create colored command examples for the help text."""
-    examples = [
-        ("Render an indentation file", "project.tree"),
-        ("Create the default template", "--init"),
-        ("Create a named template", "--init docs.tree"),
-        ("Convert a rendered tree back to a definition", "--from-tree result.tree > project.tree"),
-        ("Print input rules", "--example"),
-    ]
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-    for description, command in examples:
-        text += f"\n  {CLIStyle.color(f'# {description}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += f"\n  {CLIStyle.color(f'{script_name} {command}', CLIStyle.COLORS['CONTENT'])}\n"
-    text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-    text += f"\n  {CLIStyle.color('- Indentation files use spaces only, two spaces per level.', CLIStyle.COLORS['CONTENT'])}"
-    text += f"\n  {CLIStyle.color('- A trailing slash marks a directory.', CLIStyle.COLORS['CONTENT'])}"
-    text += f"\n  {CLIStyle.color('- A non-directory entry with children is a collapsed node.', CLIStyle.COLORS['CONTENT'])}"
-    text += f"\n\n{CLIStyle.color('Definition example:', CLIStyle.COLORS['SUB_TITLE'])}"
-    text += f"\n{CLIStyle.color(get_example_definition().rstrip(), CLIStyle.COLORS['EXAMPLE'])}"
-    return text
 
 
 @dataclass
@@ -251,7 +327,7 @@ class TreeGenerator:
                 return file.read()
         except FileNotFoundError as error:
             raise TreeParseError(f"File '{filepath}' was not found.") from error
-        except OSError as error:
+        except (OSError, UnicodeDecodeError) as error:
             raise TreeParseError(f"Could not read '{filepath}': {error}.") from error
 
     def _clean_rendered_lines(self, content: str) -> list[tuple[int, str]]:
@@ -321,38 +397,57 @@ def main() -> int:
     """Parse arguments and render a tree definition."""
     script_name = os.path.basename(sys.argv[0])
     parser = ColoredArgumentParser(
-        description="Render a directory tree from a simple indentation file.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=create_example_text(script_name),
+        prog=script_name,
+        title="Tree creator",
+        description="Render a directory tree from an indented text file.",
+        synopsis="[options] [FILE]",
+        no_args="Show this help and exit.",
+        examples=(
+            ("Render a definition", "project.tree"),
+            ("Create the default template", "--init"),
+            ("Create a named template", "--init docs.tree"),
+            (
+                "Recover indentation from a tree",
+                "--from-tree result.tree > project.tree",
+            ),
+            ("Print the rules and a sample definition", "--example"),
+        ),
+        notes=(
+            "Choose one of FILE, --example, --init or --from-tree.",
+            "Indent with two spaces per level. End directory names with a slash.",
+            "An entry with children but no trailing slash appears collapsed.",
+        ),
     )
     parser.add_argument(
         "source",
         nargs="?",
-        metavar=CLIStyle.color("FILE", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color("Indentation file to render."),
+        metavar="FILE",
+        help="Indentation file to render.",
     )
-    action_group = parser.add_mutually_exclusive_group()
+    action_group = parser.add_argument_group(
+        "Templates and conversion"
+    ).add_mutually_exclusive_group()
     action_group.add_argument(
         "--example",
         action="store_true",
-        help=CLIStyle.color("Show indentation rules and an example."),
+        help="Show indentation rules and an example.",
     )
     action_group.add_argument(
         "--init",
         nargs="?",
         const="project.tree",
-        metavar=CLIStyle.color("FILE", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color("Create an editable example file; default: project.tree."),
+        metavar="FILE",
+        help="Create an editable example file; default: project.tree.",
     )
     parser.add_argument(
         "--log",
         action="store_true",
-        help=CLIStyle.color("Enable diagnostic output."),
+        help="Enable diagnostic output.",
     )
-    parser.add_argument(
+    action_group.add_argument(
         "--from-tree",
-        metavar=CLIStyle.color("FILE", CLIStyle.COLORS["WARNING"]),
-        help=CLIStyle.color("Convert a rendered tree file to indentation text."),
+        metavar="FILE",
+        help="Convert a rendered tree file to indentation text.",
     )
     args = parser.parse_args()
 
@@ -361,6 +456,8 @@ def main() -> int:
     generator = TreeGenerator()
 
     try:
+        if args.source and (args.example or args.init is not None or args.from_tree is not None):
+            parser.error("FILE cannot be used with --example, --init or --from-tree.")
         if args.example:
             print(generator.format_rules())
             return 0
@@ -369,8 +466,6 @@ def main() -> int:
             print(CLIStyle.color(f"Example file created: {args.init}"))
             return 0
         if args.from_tree:
-            if args.source:
-                parser.error("FILE cannot be used with --from-tree.")
             sys.stdout.write(
                 generator.to_indentation_text(
                     generator.load_rendered_tree_file(args.from_tree)
@@ -384,18 +479,26 @@ def main() -> int:
         generator.render(generator.load_tree_file(args.source))
         return 0
     except FileExistsError:
-        print(CLIStyle.color(f"Error: '{args.init}' already exists.", CLIStyle.COLORS["ERROR"]))
+        print(f"Error: '{args.init}' already exists.", file=sys.stderr)
         return 1
-    except TreeParseError as error:
-        print(CLIStyle.color(f"Error: {error}", CLIStyle.COLORS["ERROR"]))
+    except (TreeParseError, OSError) as error:
+        print(f"Error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print(CLIStyle.color("\nOperation cancelled.", CLIStyle.COLORS["WARNING"]))
+        print("\nOperation cancelled.", file=sys.stderr)
         return 0
     except Exception as error:
-        print(CLIStyle.color(f"Unexpected error: {error}", CLIStyle.COLORS["ERROR"]))
+        print(f"Unexpected error: {error}", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        try:
+            from colorama import init as colorama_init
+        except ImportError:
+            pass
+        else:
+            colorama_init(autoreset=True)
+
     sys.exit(main())

@@ -14,16 +14,17 @@ Sub-commands:
 import argparse
 import importlib
 import json
+import os
 import re
 import shutil
 import sys
 import tempfile
+import textwrap
 from glob import glob
+from html import unescape
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List, TextIO
 from urllib.parse import unquote
-
-from faker import Faker
 
 DEBUG_MODE = False
 
@@ -39,11 +40,14 @@ IMAGE_EXTENSIONS = {
     ".ico",
 }
 
-MD_IMAGE_PATTERNS = [
-    re.compile(r"!\[.*?\]\((.+?)\)"),
-    re.compile(r'<img\s[^>]*src=["\']([^"\']+)["\']', re.IGNORECASE),
-    re.compile(r"^\[.*?\]:\s*(.+)$", re.MULTILINE),
-]
+MD_IMAGE_START = re.compile(
+    r"!\[.*?\]\(|^ {0,3}\[(?:\\.|[^\]\\\n])+\]:", re.MULTILINE
+)
+HTML_IMAGE_SRC = re.compile(
+    r"""<img\b[^>]*?\ssrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""",
+    re.IGNORECASE,
+)
+MD_PAREN_TITLE = re.compile(r"\((?:\\.|[^()\\\r\n])*\)[ \t]*(?=\)|\r?$)", re.MULTILINE)
 
 DM_BACKUP_PREFIX = "mdtool-dm-"
 DM_MAP_PREFIX = DM_BACKUP_PREFIX + "map-"
@@ -51,7 +55,7 @@ DM_MARKER_PREFIX = "@DM"
 TF_BACKUP_PREFIX = "mdtool-tf-"
 
 
-def debug(*args, **kwargs) -> None:
+def debug(*args: Any, **kwargs: Any) -> None:
     if not DEBUG_MODE:
         return
     import inspect
@@ -74,7 +78,11 @@ class CLIStyle:
     }
 
     @staticmethod
-    def color(text: str, color: int = 3) -> str:
+    def color(text: str, color: int = 3, *, stream: TextIO | None = None) -> str:
+        if stream is None:
+            stream = sys.stdout
+        if not stream.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+            return text
         codes = {
             0: "{}",
             1: "\033[1;30m{}\033[0m",
@@ -90,143 +98,178 @@ class CLIStyle:
 
     @staticmethod
     def print(text: str, color: int = 0) -> None:
-        print(CLIStyle.color(text, color) if color else text)
+        print(CLIStyle.color(text, color, stream=sys.stdout))
 
-
-class ColoredHelpFormatter(argparse.RawDescriptionHelpFormatter):
-    """Color option names while preserving the layout of help examples."""
-
-    def _format_action_invocation(self, action: argparse.Action) -> str:
-        if not action.option_strings:
-            return super()._format_action_invocation(action)
-        if action.nargs == 0:
-            options = action.option_strings
-        else:
-            metavar = self._get_default_metavar_for_optional(action)
-            arguments = self._format_args(action, metavar)
-            options = [f"{option} {arguments}" for option in action.option_strings]
-        return ", ".join(
-            CLIStyle.color(option, CLIStyle.COLORS["SUB_TITLE"]) for option in options
-        )
+    @staticmethod
+    def error(text: str) -> None:
+        """Write a styled error to stderr."""
+        message = CLIStyle.color(text, CLIStyle.COLORS["ERROR"], stream=sys.stderr)
+        print(message, file=sys.stderr)
 
 
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Keep descriptions and section headings consistent with CLI output."""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def format_help(self) -> str:
-        formatter = self._get_formatter()
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
+
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
+
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
+        )
+
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
             )
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-        for group in self._action_groups:
-            formatter.start_section(
-                CLIStyle.color(group.title, CLIStyle.COLORS["TITLE"])
-            )
-            formatter.add_arguments(group._group_actions)
-            formatter.end_section()
-        if self.epilog:
-            formatter.add_text(self.epilog)
-        return formatter.format_help()
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
 
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
 
-def _build_main_epilog(script_name: str) -> str:
-    C = CLIStyle.color
-    T = CLIStyle.COLORS
-    lines = [
-        C("Examples:", T["TITLE"]),
-        C("  # 1) Clean unreferenced images", T["SUB_TITLE"]),
-        C(f"  {script_name} cleanimg -d ~/notes --assets assets", T["EXAMPLE"]),
-        C(f"  {script_name} cleanimg -d ~/notes --dry-run", T["EXAMPLE"]),
-        C(f"  {script_name} cleanimg --rm -y", T["EXAMPLE"]),
-        "",
-        C("  # 2) Data masking in markdown files (and undo)", T["SUB_TITLE"]),
-        C(f'  {script_name} datamasking "SECRET1" "SECRET2"', T["EXAMPLE"]),
-        C(
-            f'  {script_name} datamasking /path/to/file.md "SECRET"',
-            T["EXAMPLE"],
-        ),
-        C(
-            f'  {script_name} datamasking --path "*.md" "SECRET"',
-            T["EXAMPLE"],
-        ),
-        C(
-            f"  {script_name} datamasking --marker --sensitive-file secrets_map.json --path file.md",
-            T["EXAMPLE"],
-        ),
-        C(
-            f"  {script_name} datamasking --restore --path file.md --field DB_PASSWORD",
-            T["EXAMPLE"],
-        ),
-        C(f"  {script_name} datamasking undo", T["EXAMPLE"]),
-        C(f"  {script_name} datamasking undo -y", T["EXAMPLE"]),
-        "",
-        C("  # 3) Unflatten Word-pasted tables", T["SUB_TITLE"]),
-        C(f"  {script_name} tableformat -d .", T["EXAMPLE"]),
-        C(f"  {script_name} tableformat path/to/file.md", T["EXAMPLE"]),
-        C(f"  {script_name} tableformat --dry-run path/to/file.md", T["EXAMPLE"]),
-        C(f"  {script_name} tableformat undo", T["EXAMPLE"]),
-        C(f"  {script_name} tableformat undo -y", T["EXAMPLE"]),
-        "",
-        C("  # 4) Render Mermaid diagrams", T["SUB_TITLE"]),
-        C(f"  {script_name} mermaid", T["EXAMPLE"]),
-        C(f"  {script_name} mermaid -o diagram.png < diagram.mmd", T["EXAMPLE"]),
-        "",
-        C("  # 5) Render Markdown in the terminal", T["SUB_TITLE"]),
-        C(f"  {script_name} render /path/to/file.md", T["EXAMPLE"]),
-        C(f"  cat file.md | {script_name} render -", T["EXAMPLE"]),
-        "",
-        C("Notes:", T["TITLE"]),
-        C(
-            "  cleanimg        : Unreferenced images are MOVED to /tmp by default.",
-            T["CONTENT"],
-        ),
-        C(
-            "                   Use --rm only when you are sure they are no longer needed.",
-            T["WARNING"],
-        ),
-        C(
-            "  datamasking     : Target can be directory, file path or glob pattern.",
-            T["CONTENT"],
-        ),
-        C(
-            "                   Per-string and per-file replacement counts are reported.",
-            T["CONTENT"],
-        ),
-        C(
-            "                   Non-dry-run runs create /tmp backups, which 'undo' can restore.",
-            T["CONTENT"],
-        ),
-        C(
-            "  tableformat      : Restores empty cells for merged columns (e.g. domain/device) from Word.",
-            T["CONTENT"],
-        ),
-        C(
-            "                   Non-dry-run runs create /tmp backups, which 'undo' can restore.",
-            T["CONTENT"],
-        ),
-        C(
-            "  mermaid         : Paste a diagram and finish input with Ctrl+D (Windows: Ctrl+Z, Enter).",
-            T["CONTENT"],
-        ),
-    ]
-    return "\n".join(lines)
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    script_name = Path(sys.argv[0]).name
+    cleanup = "cleanimg moves unused images to /tmp. Use --rm only if permanent deletion is safe."
+    backups = "Masking and table formatting back up files in /tmp. Each command's undo overwrites files with its latest backup."
+    markers = "Masking prints sensitive values. Protect the output, backups and marker mappings in /tmp."
+    paste = "Finish pasted input with Ctrl+D (Windows: Ctrl+Z, Enter)."
     parser = ColoredArgumentParser(
-        description=(
-            "Markdown helper toolkit.\n"
-            "- cleanimg / ci     : Clean unreferenced images in assets directory.\n"
-            "- datamasking / dm  : Mask sensitive strings in markdown files using Faker or reversible markers.\n"
-            "- tableformat / tf  : Unflatten Word-pasted tables (restore merged-cell hierarchy).\n"
-            "- mermaid / mm      : Render Mermaid diagrams to an image.\n"
-            "- render / r / show : Render Markdown to the terminal with Rich."
+        prog=Path(sys.argv[0]).name,
+        title="Markdown toolkit",
+        description="Edit Markdown, mask text and render files or diagrams.",
+        synopsis="[--log] COMMAND ...",
+        no_args="Show this help and exit with status 0.",
+        examples=(
+            ("Review unused images", "cleanimg -d ~/notes --dry-run"),
+            (
+                "Preview masking in a file",
+                "datamasking --dry-run --path notes.md SECRET",
+            ),
+            ("Preview table repairs", "tableformat --dry-run notes.md"),
+            ("Save a Mermaid diagram", "mermaid -o diagram.png < diagram.mmd"),
+            ("Read Markdown in the terminal", "render notes.md"),
         ),
-        formatter_class=ColoredHelpFormatter,
-        epilog=_build_main_epilog(script_name),
+        notes=(
+            cleanup,
+            backups,
+            markers,
+            "Mermaid reads standard input. " + paste,
+            "Mermaid never overwrites existing images.",
+        ),
     )
     parser.add_argument(
         "--log",
@@ -234,14 +277,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Enable debug output (prints to stderr)",
     )
 
-    subparsers = parser.add_subparsers(dest="command", help="Sub-commands")
+    subparsers = parser.add_subparsers(dest="command", prog=parser.prog)
 
     clean_parser = subparsers.add_parser(
         "cleanimg",
         aliases=["ci"],
-        help="Clean unreferenced images in assets directory",
-        formatter_class=ColoredHelpFormatter,
-        description="Scan markdown files and move/delete unreferenced images in assets directory.",
+        group="Cleanup",
+        help="Find and move or delete unused images",
+        description="Scan Markdown for image references and clean up unused assets.",
+        examples=(
+            ("List unused images without moving them", "--dry-run"),
+            ("Move unused images after confirmation", "-d ~/notes --assets assets"),
+        ),
+        notes=(cleanup, "With --rm, adding --yes deletes files without asking."),
     )
     clean_parser.add_argument(
         "-d",
@@ -254,7 +302,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--assets",
         default="./assets",
         metavar="DIR",
-        help="Path to the assets/images directory (default: ./assets)",
+        help="Assets directory relative to the scan directory (default: %(default)s)",
     )
     clean_parser.add_argument(
         "--rm",
@@ -276,43 +324,45 @@ def _build_parser() -> argparse.ArgumentParser:
     mask_parser = subparsers.add_parser(
         "datamasking",
         aliases=["dm"],
-        help=(
-            "Mask sensitive strings in markdown files using Faker or reversible markers"
+        group="Editing",
+        help="Mask sensitive text or restore original values",
+        description="Mask text with Faker data or reversible markers.",
+        synopsis="[options] [VALUE ...]",
+        examples=(
+            ("Preview replacements across files", '--dry-run --path "*.md" SECRET'),
+            (
+                "Use labels from JSON",
+                "--marker --sensitive-file secrets.json --path notes.md",
+            ),
+            ("Restore a single label", "--restore --path notes.md --field EMAIL"),
+            ("Restore the latest masking backup", "undo"),
         ),
-        formatter_class=ColoredHelpFormatter,
-        description=(
-            "Data masking for markdown content.\n"
-            "- Faker mode (default): replace sensitive values with random fake strings.\n"
-            "- Marker mode (--marker): replace values with readable placeholders "
-            "like [[MASK:LABEL:0000]] and save mappings to /tmp for later restore.\n"
-            "Use --sensitive-file to load keys from a file and --restore/--field to "
-            "restore markers back to original values."
+        notes=(
+            markers,
+            "Masking accepts a file, directory or glob and reports replacement counts.",
+            "Use restore or --restore for the latest marker mapping. "
+            "The undo action overwrites files with the latest masking backup in /tmp.",
+            "Install Faker for default masking with pip install Faker.",
         ),
     )
     mask_parser.add_argument(
         "sensitive",
         nargs="*",
-        help=(
-            "Sensitive strings to be masked. "
-            "In marker mode, supports LABEL=VALUE format."
-        ),
+        metavar="VALUE",
+        help="Literal strings to mask, or undo or restore as the only value.",
     )
     mask_parser.add_argument(
         "-d",
         "--directory",
         default=".",
         metavar="DIR",
-        help="Directory containing markdown files to process when no explicit path is provided (default: cwd)",
+        help="Directory to scan (default: current directory)",
     )
     mask_parser.add_argument(
         "--path",
         metavar="PATH",
-        help=(
-            "Target directory / file / glob pattern to process. "
-            "If omitted, use -d/--directory. "
-            "If not set but the first sensitive argument looks like a path or glob, "
-            "it will be treated as PATH automatically."
-        ),
+        help="File, directory or glob. Defaults to the first value if it names "
+        "an existing path or contains * or ?, otherwise to --directory.",
     )
     mask_parser.add_argument(
         "--dry-run",
@@ -323,7 +373,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "-y",
         "--yes",
         action="store_true",
-        help="Skip confirmation prompt (e.g. for 'dm undo')",
+        help="Skip confirmation for masking, restore or undo.",
     )
     mask_parser.add_argument(
         "-i",
@@ -334,10 +384,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mask_parser.add_argument(
         "--marker",
         action="store_true",
-        help=(
-            "Use reversible marker placeholders instead of random fake data. "
-            "Markers are written as [[MASK:LABEL:NNNN]]."
-        ),
+        help=f"Use reversible markers such as {DM_MARKER_PREFIX}:0000:FIELD instead of Faker data.",
     )
     mask_parser.add_argument(
         "--restore",
@@ -359,24 +406,25 @@ def _build_parser() -> argparse.ArgumentParser:
     mask_parser.add_argument(
         "--sensitive-file",
         metavar="FILE",
-        help=(
-            "Load sensitive values from JSON file. Expected format: "
-            '{"sensitive_text": "marker_label", ...}. '
-            "In marker mode, keys are the exact sensitive strings that appear "
-            "in markdown and values are human-readable labels included in "
-            "markers; in faker mode, only the keys are used as sensitive strings."
-        ),
+        help='Read a JSON object such as {"sensitive_text": "LABEL"}. '
+        "Faker uses the keys. Marker mode also uses the labels.",
     )
 
     tf_parser = subparsers.add_parser(
         "tableformat",
         aliases=["tf"],
-        help="Unflatten markdown tables (restore merged-cell hierarchy from Word paste)",
-        formatter_class=ColoredHelpFormatter,
-        description=(
-            "Fix tables pasted from Word where the first column had merged cells.\n"
-            "Content is shifted left in raw paste; this restores empty cells by carrying\n"
-            "the previous row's values for leading columns."
+        group="Editing",
+        help="Repair tables pasted from Word",
+        description="Restore empty leading cells where Word merged rows in a table.",
+        synopsis="[options] [PATH]",
+        examples=(
+            ("Preview repairs", "--dry-run notes.md"),
+            ("Repair tables in a directory", "-d ~/notes"),
+            ("Restore the latest table backup", "undo"),
+        ),
+        notes=(
+            "Formatting edits files in place after backing them up in /tmp.",
+            "The undo action overwrites files with the latest table backup.",
         ),
     )
     tf_parser.add_argument(
@@ -402,86 +450,49 @@ def _build_parser() -> argparse.ArgumentParser:
         "-y",
         "--yes",
         action="store_true",
-        help="Skip confirmation prompt (e.g. for 'tf undo')",
+        help="Skip confirmation when undoing table changes.",
     )
 
     mermaid_parser = subparsers.add_parser(
         "mermaid",
         aliases=["mm"],
-        help="Render a Mermaid diagram to a PNG or SVG image",
-        formatter_class=ColoredHelpFormatter,
-        description=(
-            "Paste Mermaid code and finish input with Ctrl+D "
-            "(Windows: Ctrl+Z, Enter).\n"
-            "Markdown Mermaid code fences and piped input are also supported."
+        group="Rendering",
+        help="Render a Mermaid diagram as PNG or SVG",
+        description="Render plain or Markdown-fenced Mermaid code from standard input.",
+        examples=(
+            ("Paste a diagram", ""),
+            ("Save an SVG", "-o diagram.svg < diagram.mmd"),
         ),
-        epilog="\n".join(
-            [
-                CLIStyle.color("Examples:", CLIStyle.COLORS["TITLE"]),
-                CLIStyle.color(f"  {script_name} mermaid", CLIStyle.COLORS["EXAMPLE"]),
-                CLIStyle.color(
-                    f"  {script_name} mermaid -o diagram.png < diagram.mmd",
-                    CLIStyle.COLORS["EXAMPLE"],
-                ),
-                CLIStyle.color(
-                    f"  {script_name} mm -o diagram.svg < diagram.mmd",
-                    CLIStyle.COLORS["EXAMPLE"],
-                ),
-                "",
-                CLIStyle.color(
-                    'Install: pip install "mermaid-render>=0.14.1,<0.15"',
-                    CLIStyle.COLORS["CONTENT"],
-                ),
-                CLIStyle.color(
-                    "Existing output files are never overwritten.",
-                    CLIStyle.COLORS["CONTENT"],
-                ),
-            ]
+        notes=(
+            paste,
+            "Existing output files are never overwritten.",
+            'Install with pip install "mermaid-render>=0.14.1,<0.15".',
         ),
     )
     mermaid_parser.add_argument(
         "-o",
         "--output",
         metavar="FILE",
-        help=CLIStyle.color(
-            "Output .png or .svg file (default: mermaid.png, then mermaid-1.png, etc.)",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        help="Output PNG or SVG file (default: mermaid.png, then mermaid-1.png, etc.)",
     )
 
     render_parser = subparsers.add_parser(
         "render",
         aliases=["r", "show"],
-        help="Render Markdown to the terminal with Rich",
-        formatter_class=ColoredHelpFormatter,
-        description="Render a UTF-8 Markdown file to the terminal with Rich.",
-        epilog="\n".join(
-            [
-                CLIStyle.color("Examples:", CLIStyle.COLORS["TITLE"]),
-                CLIStyle.color(
-                    f"  {script_name} render /path/to/file.md",
-                    CLIStyle.COLORS["EXAMPLE"],
-                ),
-                CLIStyle.color(
-                    f"  {script_name} r /path/to/file.md",
-                    CLIStyle.COLORS["EXAMPLE"],
-                ),
-                CLIStyle.color(
-                    f"  cat file.md | {script_name} show -",
-                    CLIStyle.COLORS["EXAMPLE"],
-                ),
-                "",
-                CLIStyle.color("Install: pip install rich", CLIStyle.COLORS["CONTENT"]),
-            ]
+        group="Rendering",
+        help="Display Markdown in the terminal",
+        description="Render UTF-8 Markdown in the terminal with Rich.",
+        synopsis="PATH",
+        examples=(
+            ("Read a file", "notes.md"),
+            ("Read standard input", "- < notes.md"),
         ),
+        notes=("Install Rich with pip install rich.",),
     )
     render_parser.add_argument(
         "path",
-        metavar=CLIStyle.color("PATH", CLIStyle.COLORS["CONTENT"]),
-        help=CLIStyle.color(
-            "Markdown file to render, or - to read from standard input",
-            CLIStyle.COLORS["CONTENT"],
-        ),
+        metavar="PATH",
+        help="Markdown file to render, or - for standard input",
     )
 
     return parser
@@ -606,15 +617,10 @@ def resolve_directories(args: argparse.Namespace) -> tuple[Path, Path]:
 
 def validate_directories(scan_dir: Path, assets_dir: Path) -> bool:
     if not scan_dir.is_dir():
-        CLIStyle.print(
-            f"[ERROR] Directory not found: {scan_dir}", CLIStyle.COLORS["ERROR"]
-        )
+        CLIStyle.error(f"[ERROR] Directory not found: {scan_dir}")
         return False
     if not assets_dir.is_dir():
-        CLIStyle.print(
-            f"[ERROR] Assets directory not found: {assets_dir}",
-            CLIStyle.COLORS["ERROR"],
-        )
+        CLIStyle.error(f"[ERROR] Assets directory not found: {assets_dir}")
         return False
     return True
 
@@ -627,11 +633,42 @@ def find_markdown_files(directory: Path) -> list[Path]:
     ]
 
 
+def _markdown_destination(text: str, start: int) -> str:
+    """Read a destination after an image opener or reference definition."""
+    while start < len(text) and text[start].isspace():
+        start += 1
+    angled = text.startswith("<", start)
+    if angled:
+        start += 1
+    depth = 0
+    end = start
+    while end < len(text) and text[end] not in "\r\n":
+        char = text[end]
+        if char == "\\" and end + 1 < len(text) and text[end + 1] in r"\()<>":
+            end += 2
+            continue
+        if angled:
+            if char == ">":
+                break
+        elif char == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and end > start and text[end - 1].isspace() and (
+            char in "\"'" or (char == "(" and MD_PAREN_TITLE.match(text, end))
+        ):
+            # Titles may contain closing parentheses. Keep ordinary spaces in paths.
+            break
+        elif char == "(":
+            depth += 1
+        end += 1
+    return re.sub(r"\\([\\()<>])", r"\1", text[start:end].rstrip())
+
+
 def normalize_image_path(raw: str, md_parent: Path) -> Path:
-    raw = unquote(raw.strip())
-    raw = re.sub(r'\s+"[^"]*"$', "", raw)
-    raw = re.sub(r"\s+'[^']*'$", "", raw)
-    path = Path(raw)
+    """Strip URL suffixes before decoding literal %23 and %3F in filenames."""
+    destination = re.split(r"[?#]", unescape(raw.strip()), maxsplit=1)[0]
+    path = Path(unquote(destination))
     if not path.is_absolute():
         return (md_parent / path).resolve()
     return path.resolve()
@@ -641,20 +678,23 @@ def extract_referenced_images(md_files: list[Path], assets_dir: Path) -> set[str
     referenced: set[str] = set()
     resolved_assets = assets_dir.resolve()
     for md_file in md_files:
+        # A partial scan could mark referenced images for deletion.
         try:
-            content = md_file.read_text(encoding="utf-8", errors="replace")
-        except OSError as e:
-            debug(f"Cannot read {md_file}: {e}")
-            continue
-        for pattern in MD_IMAGE_PATTERNS:
-            for match in pattern.finditer(content):
-                img_path = normalize_image_path(match.group(1), md_file.parent)
-                try:
-                    img_path.relative_to(resolved_assets)
-                    referenced.add(img_path.name)
-                    debug(f"Referenced: {img_path.name} (from {md_file.name})")
-                except ValueError:
-                    pass
+            content = md_file.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Invalid UTF-8 in {md_file}") from exc
+        destinations = [
+            _markdown_destination(content, match.end())
+            for match in MD_IMAGE_START.finditer(content)
+        ]
+        destinations.extend(
+            match[1] or match[2] or match[3] for match in HTML_IMAGE_SRC.finditer(content)
+        )
+        for raw in destinations:
+            img_path = normalize_image_path(raw, md_file.parent)
+            if img_path.is_relative_to(resolved_assets):
+                referenced.add(img_path.name)
+                debug(f"Referenced: {img_path.name} (from {md_file.name})")
     return referenced
 
 
@@ -740,7 +780,7 @@ def execute_move(unreferenced: list[Path], assets_dir: Path) -> None:
 def execute_delete(unreferenced: list[Path]) -> None:
     for img in unreferenced:
         img.unlink()
-        CLIStyle.print(f"  [DELETED] {img.name}", CLIStyle.COLORS["ERROR"])
+        print(CLIStyle.color(f"  [DELETED] {img.name}", CLIStyle.COLORS["ERROR"]))
     print()
     CLIStyle.print(f"Deleted {len(unreferenced)} file(s).", CLIStyle.COLORS["WARNING"])
 
@@ -828,10 +868,7 @@ def _run_datamasking(args: argparse.Namespace) -> int:
         elif target_path.is_file():
             paths.append(target_path)
         else:
-            CLIStyle.print(
-                f"[ERROR] Target path not found: {target_path}",
-                CLIStyle.COLORS["ERROR"],
-            )
+            CLIStyle.error(f"[ERROR] Target path not found: {target_path}")
             return 1
 
     if not paths:
@@ -848,24 +885,19 @@ def _run_datamasking(args: argparse.Namespace) -> int:
         try:
             text = file_path.read_text(encoding="utf-8")
         except OSError as e:
-            CLIStyle.print(
-                f"[ERROR] Cannot read sensitive file: {file_path} ({e})",
-                CLIStyle.COLORS["ERROR"],
-            )
+            CLIStyle.error(f"[ERROR] Cannot read sensitive file: {file_path} ({e})")
             return 1
         try:
             loaded = json.loads(text) if text.strip() else {}
         except json.JSONDecodeError as e:
-            CLIStyle.print(
-                f"[ERROR] Sensitive file must be valid JSON object: {file_path} ({e})",
-                CLIStyle.COLORS["ERROR"],
+            CLIStyle.error(
+                f"[ERROR] Sensitive file must be valid JSON object: {file_path} ({e})"
             )
             return 1
         if not isinstance(loaded, dict):
-            CLIStyle.print(
+            CLIStyle.error(
                 f"[ERROR] Sensitive file must be a JSON object mapping "
-                f'"sensitive_text" -> "marker_label": {file_path}',
-                CLIStyle.COLORS["ERROR"],
+                f'"sensitive_text" -> "marker_label": {file_path}'
             )
             return 1
         for key, value in loaded.items():
@@ -886,10 +918,15 @@ def _run_datamasking(args: argparse.Namespace) -> int:
         all_values.extend(raw_sensitive)
         all_values.extend(file_json.keys())
         if not all_values:
-            CLIStyle.print(
-                "[ERROR] No sensitive strings provided for data masking.",
-                CLIStyle.COLORS["ERROR"],
-            )
+            CLIStyle.error("[ERROR] No sensitive strings provided for data masking.")
+            return 1
+
+        try:
+            from faker import Faker
+        except ModuleNotFoundError as exc:
+            if exc.name != "faker":
+                raise
+            CLIStyle.error("[ERROR] Install Faker: pip install Faker")
             return 1
 
         faker = Faker()
@@ -974,10 +1011,7 @@ def _run_datamasking(args: argparse.Namespace) -> int:
                     md_file.write_text(content, encoding="utf-8")
                 except OSError as e:
                     debug(f"Cannot write {md_file}: {e}")
-                    CLIStyle.print(
-                        f"[ERROR] Failed to write file: {md_file}",
-                        CLIStyle.COLORS["ERROR"],
-                    )
+                    CLIStyle.error(f"[ERROR] Failed to write file: {md_file}")
                     content = original_content
 
         if total_replacements == 0:
@@ -1016,10 +1050,7 @@ def _run_datamasking(args: argparse.Namespace) -> int:
         marker_items.append({"label": marker_label, "value": sensitive_text})
 
     if not marker_items:
-        CLIStyle.print(
-            "[ERROR] No sensitive strings provided for marker mode.",
-            CLIStyle.COLORS["ERROR"],
-        )
+        CLIStyle.error("[ERROR] No sensitive strings provided for marker mode.")
         return 1
 
     marker_items.sort(key=lambda item: len(item["value"]), reverse=True)
@@ -1108,10 +1139,7 @@ def _run_datamasking(args: argparse.Namespace) -> int:
                 md_file.write_text(content, encoding="utf-8")
             except OSError as e:
                 debug(f"Cannot write {md_file}: {e}")
-                CLIStyle.print(
-                    f"[ERROR] Failed to write file: {md_file}",
-                    CLIStyle.COLORS["ERROR"],
-                )
+                CLIStyle.error(f"[ERROR] Failed to write file: {md_file}")
                 content = original_content
                 continue
 
@@ -1215,10 +1243,7 @@ def _run_datamasking_restore(args: argparse.Namespace) -> int:
     try:
         manifest = json.loads(mapping_path.read_text(encoding="utf-8"))
     except Exception as e:
-        CLIStyle.print(
-            f"[ERROR] Failed to read marker mapping: {e}",
-            CLIStyle.COLORS["ERROR"],
-        )
+        CLIStyle.error(f"[ERROR] Failed to read marker mapping: {e}")
         return 1
 
     files_mapping = manifest.get("files", {})
@@ -1309,10 +1334,7 @@ def _run_datamasking_restore(args: argparse.Namespace) -> int:
                 file_path.write_text(content, encoding="utf-8")
             except OSError as e:
                 debug(f"Cannot write {file_path}: {e}")
-                CLIStyle.print(
-                    f"[ERROR] Failed to restore {file_path}: {e}",
-                    CLIStyle.COLORS["ERROR"],
-                )
+                CLIStyle.error(f"[ERROR] Failed to restore {file_path}: {e}")
                 continue
 
         total_restored += file_restored
@@ -1366,10 +1388,7 @@ def _run_datamasking_undo(args: argparse.Namespace) -> int:
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as e:
-        CLIStyle.print(
-            f"[ERROR] Failed to read backup manifest: {e}",
-            CLIStyle.COLORS["ERROR"],
-        )
+        CLIStyle.error(f"[ERROR] Failed to read backup manifest: {e}")
         return 1
 
     files = [Path(p) for p in manifest.get("files", [])]
@@ -1410,10 +1429,7 @@ def _run_datamasking_undo(args: argparse.Namespace) -> int:
                 )
                 restored += 1
             except OSError as e:
-                CLIStyle.print(
-                    f"[ERROR] Failed to restore {original}: {e}",
-                    CLIStyle.COLORS["ERROR"],
-                )
+                CLIStyle.error(f"[ERROR] Failed to restore {original}: {e}")
 
     if restored == 0:
         CLIStyle.print(
@@ -1495,10 +1511,7 @@ def _run_tableformat_undo(args: argparse.Namespace) -> int:
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as e:
-        CLIStyle.print(
-            f"[ERROR] Failed to read backup manifest: {e}",
-            CLIStyle.COLORS["ERROR"],
-        )
+        CLIStyle.error(f"[ERROR] Failed to read backup manifest: {e}")
         return 1
 
     entries = manifest.get("files", [])
@@ -1532,10 +1545,7 @@ def _run_tableformat_undo(args: argparse.Namespace) -> int:
         if not original or not backup_file:
             continue
         if not backup_file.is_file():
-            CLIStyle.print(
-                f"[ERROR] Backup file missing: {backup_file}",
-                CLIStyle.COLORS["ERROR"],
-            )
+            CLIStyle.error(f"[ERROR] Backup file missing: {backup_file}")
             continue
         try:
             shutil.copy2(str(backup_file), str(original))
@@ -1545,10 +1555,7 @@ def _run_tableformat_undo(args: argparse.Namespace) -> int:
             )
             restored += 1
         except OSError as e2:
-            CLIStyle.print(
-                f"[ERROR] Failed to restore {original}: {e2}",
-                CLIStyle.COLORS["ERROR"],
-            )
+            CLIStyle.error(f"[ERROR] Failed to restore {original}: {e2}")
 
     if restored == 0:
         CLIStyle.print(
@@ -1582,32 +1589,29 @@ def _run_tableformat(args: argparse.Namespace) -> int:
             CLIStyle.COLORS["INFO"],
         )
     total_tables = 0
+    failures = 0
     for md_file in paths:
         try:
-            content = md_file.read_text(encoding="utf-8", errors="replace")
-        except OSError as e:
-            debug(f"Cannot read {md_file}: {e}")
-            CLIStyle.print(
-                f"[ERROR] Cannot read {md_file}: {e}",
-                CLIStyle.COLORS["ERROR"],
-            )
-            continue
-        new_content, count = _transform_tables_in_content(content)
-        if count == 0:
+            content = md_file.read_text(encoding="utf-8")
+            new_content, count = _transform_tables_in_content(content)
+            if count == 0:
+                continue
+            if not dry_run:
+                md_file.write_text(new_content, encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            failures += 1
+            CLIStyle.error(f"[ERROR] Cannot format {md_file}: {exc}")
             continue
         total_tables += count
         CLIStyle.print(
             f"[TABLE] {md_file.name}: {count} table(s) reformatted",
             CLIStyle.COLORS["CONTENT"],
         )
-        if not dry_run:
-            try:
-                md_file.write_text(new_content, encoding="utf-8")
-            except OSError as e:
-                CLIStyle.print(
-                    f"[ERROR] Failed to write {md_file}: {e}",
-                    CLIStyle.COLORS["ERROR"],
-                )
+    if failures:
+        CLIStyle.error(
+            f"[ERROR] {failures} file(s) failed, {total_tables} table(s) transformed."
+        )
+        return 1
     if total_tables == 0:
         CLIStyle.print(
             "[INFO] No tables were transformed.",
@@ -1655,14 +1659,10 @@ def _run_mermaid(args: argparse.Namespace) -> int:
     output = Path(args.output).expanduser() if args.output is not None else None
     image_format = output.suffix.lower().lstrip(".") if output else "png"
     if image_format not in ("png", "svg"):
-        CLIStyle.print(
-            "[ERROR] Output must end in .png or .svg.", CLIStyle.COLORS["ERROR"]
-        )
+        CLIStyle.error("[ERROR] Output must end in .png or .svg.")
         return 1
     if output is not None and output.exists():
-        CLIStyle.print(
-            f"[ERROR] Output already exists: {output}", CLIStyle.COLORS["ERROR"]
-        )
+        CLIStyle.error(f"[ERROR] Output already exists: {output}")
         return 1
 
     try:
@@ -1670,9 +1670,8 @@ def _run_mermaid(args: argparse.Namespace) -> int:
     except ModuleNotFoundError as exc:
         if exc.name != "mermaid_render":
             raise
-        CLIStyle.print(
-            '[ERROR] Install the renderer: pip install "mermaid-render>=0.14.1,<0.15"',
-            CLIStyle.COLORS["ERROR"],
+        CLIStyle.error(
+            '[ERROR] Install the renderer: pip install "mermaid-render>=0.14.1,<0.15"'
         )
         return 1
 
@@ -1684,16 +1683,14 @@ def _run_mermaid(args: argparse.Namespace) -> int:
         )
     source = _unwrap_mermaid_fence(sys.stdin.read())
     if not source:
-        CLIStyle.print("[ERROR] No Mermaid code provided.", CLIStyle.COLORS["ERROR"])
+        CLIStyle.error("[ERROR] No Mermaid code provided.")
         return 1
 
     image_data = renderer.convert(source, format=image_format)
     try:
         saved_path = _save_mermaid_image(image_data, output)
     except FileExistsError:
-        CLIStyle.print(
-            f"[ERROR] Output already exists: {output}", CLIStyle.COLORS["ERROR"]
-        )
+        CLIStyle.error(f"[ERROR] Output already exists: {output}")
         return 1
     CLIStyle.print(
         f"[OK] Image saved to: {saved_path.resolve()}", CLIStyle.COLORS["OK"]
@@ -1709,12 +1706,7 @@ def _run_render(args: argparse.Namespace) -> int:
     except ModuleNotFoundError as exc:
         if exc.name != "rich":
             raise
-        print(
-            CLIStyle.color(
-                "[ERROR] Install Rich: pip install rich", CLIStyle.COLORS["ERROR"]
-            ),
-            file=sys.stderr,
-        )
+        CLIStyle.error("[ERROR] Install Rich: pip install rich")
         return 1
 
     try:
@@ -1724,12 +1716,7 @@ def _run_render(args: argparse.Namespace) -> int:
             else Path(args.path).expanduser().read_text(encoding="utf-8")
         )
     except (OSError, UnicodeError) as exc:
-        print(
-            CLIStyle.color(
-                f"[ERROR] Cannot read {args.path}: {exc}", CLIStyle.COLORS["ERROR"]
-            ),
-            file=sys.stderr,
-        )
+        CLIStyle.error(f"[ERROR] Cannot read {args.path}: {exc}")
         return 1
 
     markdown = rich_markdown.Markdown(source, justify="left", hyperlinks=False)
@@ -1745,7 +1732,7 @@ def main() -> int:
     DEBUG_MODE = getattr(args, "log", False)
 
     if DEBUG_MODE:
-        CLIStyle.print("[DEBUG] Debug mode enabled", CLIStyle.COLORS["CONTENT"])
+        debug("Debug mode enabled")
 
     if not args.command:
         parser.print_help()
@@ -1762,19 +1749,17 @@ def main() -> int:
             return _run_mermaid(args)
         if args.command in ("render", "r", "show"):
             return _run_render(args)
-        CLIStyle.print(
-            f"[ERROR] Unknown command: {args.command}", CLIStyle.COLORS["ERROR"]
-        )
+        CLIStyle.error(f"[ERROR] Unknown command: {args.command}")
         return 1
     except KeyboardInterrupt:
-        CLIStyle.print("\nCancelled", CLIStyle.COLORS["WARNING"])
+        print("\nCancelled", file=sys.stderr)
         return 1
     except Exception as e:
         if DEBUG_MODE:
             import traceback
 
             traceback.print_exc()
-        CLIStyle.print(f"Error: {e}", CLIStyle.COLORS["ERROR"])
+        CLIStyle.error(f"Error: {e}")
         return 1
 
 

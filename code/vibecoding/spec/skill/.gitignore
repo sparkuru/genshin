@@ -1,0 +1,2 @@
+# Keep the sample entry point visible despite global SKILL.md ignores.
+!/skill-name/SKILL.md

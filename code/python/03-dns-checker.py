@@ -10,13 +10,11 @@ import shlex
 import shutil
 import subprocess
 import sys
+import textwrap
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TextIO
-
-
-DEBUG_MODE = False
+from typing import Any, TextIO
 
 
 class CLIStyle:
@@ -34,8 +32,18 @@ class CLIStyle:
     }
 
     @staticmethod
-    def color(text: str = "", color: int = COLORS["CONTENT"]) -> str:
-        """Apply semantic colors when stdout is an interactive terminal."""
+    def color(
+        text: str = "", color: int = COLORS["CONTENT"], stream: TextIO | None = None
+    ) -> str:
+        """Apply semantic colors for the destination terminal."""
+        if stream is None:
+            stream = sys.stdout
+        if (
+            not stream.isatty()
+            or "NO_COLOR" in os.environ
+            or os.getenv("TERM") == "dumb"
+        ):
+            return text
         color_table = {
             0: "{}",
             1: "\033[1;30m{}\033[0m",
@@ -47,118 +55,167 @@ class CLIStyle:
             7: "\033[1;36m{}\033[0m",
             8: "\033[1;37m{}\033[0m",
         }
-        if not sys.stdout.isatty() or "NO_COLOR" in os.environ:
-            return text
         return color_table[color].format(text)
 
     @staticmethod
     def emit(text: str, role: str = "CONTENT", file: TextIO | None = None) -> None:
         """Print text through the shared style layer."""
-        print(CLIStyle.color(text, CLIStyle.COLORS[role]), file=file, flush=True)
+        print(CLIStyle.color(text, CLIStyle.COLORS[role], file), file=file, flush=True)
 
     @staticmethod
     def emit_parts(*parts: tuple[str, str], file: TextIO | None = None) -> None:
         """Style individual values and statuses without coloring the whole line."""
         text = "".join(
-            CLIStyle.color(text, CLIStyle.COLORS[role]) for text, role in parts
+            CLIStyle.color(text, CLIStyle.COLORS[role], file) for text, role in parts
         )
         print(text, file=file, flush=True)
 
 
-class ColoredHelpFormatter(argparse.RawDescriptionHelpFormatter):
-    """Format CLI actions using semantic option and metavar colors."""
-
-    def _format_action(self, action: argparse.Action) -> str:
-        """Color actions after argparse measures and wraps their plain text."""
-        rendered = super()._format_action(action)
-        invocation = super()._format_action_invocation(action)
-        lines = []
-        for line in rendered.splitlines(keepends=True):
-            content = line.removesuffix("\n")
-            if not content.strip():
-                lines.append(line)
-                continue
-            if invocation in content:
-                prefix, _, suffix = content.partition(invocation)
-                colored = (
-                    prefix
-                    + CLIStyle.color(invocation, CLIStyle.COLORS["SUB_TITLE"])
-                    + CLIStyle.color(suffix, CLIStyle.COLORS["CONTENT"])
-                )
-            else:
-                colored = CLIStyle.color(content, CLIStyle.COLORS["CONTENT"])
-            lines.append(colored + ("\n" if line.endswith("\n") else ""))
-        return "".join(lines)
-
-    def _format_usage(
-        self,
-        usage: str | None,
-        actions: list[argparse.Action],
-        groups: list[argparse._MutuallyExclusiveGroup],
-        prefix: str | None,
-    ) -> str:
-        """Color usage tokens only after their line wrapping is complete."""
-        rendered = super()._format_usage(usage, actions, groups, prefix)
-        tokens = {option for action in actions for option in action.option_strings}
-        tokens.update(
-            action.metavar for action in actions if isinstance(action.metavar, str)
-        )
-        if not tokens:
-            return rendered
-        pattern = (
-            r"(?<![\w-])(?:"
-            + "|".join(
-                re.escape(token) for token in sorted(tokens, key=len, reverse=True)
-            )
-            + r")(?![\w-])"
-        )
-        return re.sub(
-            pattern,
-            lambda match: CLIStyle.color(match[0], CLIStyle.COLORS["SUB_TITLE"]),
-            rendered,
-        )
-
-
 class ColoredArgumentParser(argparse.ArgumentParser):
-    """Provide styled help and errors while retaining argparse validation."""
+    """Use synopsis and example suffixes relative to the current command."""
 
-    def format_help(self) -> str:
-        """Build help with semantic headings and structured examples."""
-        formatter = self._get_formatter()
-        if self.description:
-            formatter.add_text(
-                CLIStyle.color(self.description, CLIStyle.COLORS["TITLE"])
+    def __init__(
+        self,
+        *args: Any,
+        title: str = "",
+        synopsis: str = "[options]",
+        no_args: str = "",
+        group: str = "",
+        examples: tuple[tuple[str, str], ...] = (),
+        notes: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.title = title or self.prog
+        self.synopsis = synopsis
+        self.no_args = no_args
+        self.group = group
+        self.examples = examples
+        self.notes = notes
+
+    def print_help(self, file: TextIO | None = None) -> None:
+        """Choose colors for the actual destination."""
+        stream = sys.stdout if file is None else file
+        print(self.format_help(stream), end="", file=stream)
+
+    def format_help(self, stream: TextIO | None = None) -> str:
+        """Render registered arguments and command aliases without changing parsing."""
+        width = shutil.get_terminal_size().columns
+        stream = sys.stdout if stream is None else stream
+        color = (
+            stream.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
+        )
+
+        def paint(text: str, code: int = 36) -> str:
+            return f"\033[{code}m{text}\033[0m" if color else text
+
+        lines = [paint(self.title, 1)]
+
+        def paragraph(text: str, indent: int = 2, prefix: str = "") -> None:
+            wrapped = textwrap.wrap(
+                text,
+                max(1, width - indent),
+                break_long_words=False,
+                break_on_hyphens=False,
             )
-        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
-        for action_group in self._action_groups:
-            formatter.start_section(
-                CLIStyle.color(action_group.title, CLIStyle.COLORS["TITLE"])
-            )
-            formatter.add_arguments(action_group._group_actions)
-            formatter.end_section()
-        if self.epilog:
-            formatter.add_text(self.epilog)
-        return formatter.format_help()
+            for index, line in enumerate(wrapped):
+                padding = prefix if prefix and not index else " " * indent
+                lines.append(padding + line)
+
+        def heading(name: str) -> None:
+            lines.extend(("", paint(name, 1)))
+
+        invocation = f"python3 {self.prog}"
+        paragraph(self.description or "", 0)
+        heading("Usage")
+        usage = f"{invocation} {self.synopsis}".rstrip()
+        for line in textwrap.wrap(
+            usage, max(1, width - 2), break_long_words=False, break_on_hyphens=False
+        ):
+            lines.append("  " + paint(line))
+        if self.no_args:
+            paragraph(f"No arguments: {self.no_args}")
+
+        sections = {"Commands": {}, "Arguments": {}, "Options": {}}
+        for action in self._actions:
+            if action.help == argparse.SUPPRESS:
+                continue
+            if action.nargs == argparse.PARSER and action.choices:
+                summaries = {a.dest: a.help for a in action._choices_actions}
+                aliases = {}
+                for name, child in action.choices.items():
+                    aliases.setdefault(child, []).append(name)
+                for child, names in aliases.items():
+                    summary = summaries.get(names[0]) or child.description
+                    if summary != argparse.SUPPRESS:
+                        rows = sections["Commands"].setdefault(child.group, [])
+                        rows.append((", ".join(names), summary))
+                continue
+            options = action.option_strings
+            section = "Options" if options else "Arguments"
+            group = action.container.title
+            if group in ("positional arguments", "options", "optional arguments"):
+                group = ""
+            value = action.metavar or action.dest.upper()
+            if action.choices and not action.metavar:
+                value = "{" + ",".join(map(str, action.choices)) + "}"
+            if isinstance(value, tuple):
+                value = " ".join(value)
+            elif action.nargs == "?":
+                value = f"[{value}]"
+            elif action.nargs in ("+", "*"):
+                value = f"{value} ..."
+                if action.nargs == "*":
+                    value = f"[{value}]"
+            label = ", ".join(options)
+            if action.nargs != 0:
+                label = f"{label} {value}".strip()
+            summary = action.help or ""
+            if "%(" in summary:
+                summary = summary % dict(vars(action), prog=self.prog)
+            sections[section].setdefault(group, []).append((label, summary))
+
+        for section, groups in sections.items():
+            if not groups:
+                continue
+            heading(section)
+            for index, (group, rows) in enumerate(groups.items()):
+                if index:
+                    lines.append("")
+                if group:
+                    lines.append("  " + paint(group, 1))
+                for label, summary in rows:
+                    prefix = "    " + paint(label)
+                    if width < 56 or len(label) >= 17 or not summary:
+                        lines.append(prefix)
+                        paragraph(summary or "", 6)
+                    else:
+                        paragraph(summary, 21, prefix + " " * (17 - len(label)))
+
+        if self.examples:
+            heading("Examples")
+            for caption, suffix in self.examples:
+                paragraph(caption)
+                lines.append("    " + paint(f"{invocation} {suffix}".rstrip()))
+        if self.notes or self.epilog:
+            heading("Notes")
+            for note in self.notes:
+                paragraph(note)
+            if self.epilog:
+                paragraph(self.epilog)
+        return "\n".join(lines) + "\n"
 
     def error(self, message: str) -> None:
         """Display parser errors through the shared terminal style."""
-        self.print_usage(sys.stderr)
-        self.exit(2, CLIStyle.color(f"Error: {message}\n", CLIStyle.COLORS["ERROR"]))
-
-
-def create_example_text(
-    script_name: str, examples: list[tuple[str, str]], notes: list[str] | None = None
-) -> str:
-    """Create a styled examples and notes block for CLI help."""
-    text = f"\n{CLIStyle.color('Examples:', CLIStyle.COLORS['SUB_TITLE'])}"
-    for description, command in examples:
-        text += f"\n  {CLIStyle.color(f'# {description}', CLIStyle.COLORS['EXAMPLE'])}"
-        text += f"\n  {CLIStyle.color(f'{script_name} {command}'.rstrip(), CLIStyle.COLORS['CONTENT'])}\n"
-    if notes:
-        text += f"\n{CLIStyle.color('Notes:', CLIStyle.COLORS['SUB_TITLE'])}"
-        for note in notes:
-            text += f"\n  {CLIStyle.color(f'- {note}', CLIStyle.COLORS['CONTENT'])}"
-    return text
+        self.exit(
+            2,
+            self.format_usage()
+            + CLIStyle.color(
+                f"Error: {message}\n", CLIStyle.COLORS["ERROR"], sys.stderr
+            ),
+        )
 
 
 def positive_timeout(value: str) -> float:
@@ -304,13 +361,19 @@ class DnsChecker:
     """Collect DNS evidence without changing resolver or network configuration."""
 
     def __init__(
-        self, timeout: float, use_sudo: bool = False, verbose: bool = False
+        self,
+        timeout: float,
+        use_sudo: bool = False,
+        verbose: bool = False,
+        *,
+        debug: bool = False,
     ) -> None:
         """Store command limits and optional noninteractive elevation."""
         self.timeout = timeout
         self.use_sudo = use_sudo
         self.os_name = platform.system()
         self.verbose = verbose
+        self.debug = debug
         self.resolver_target = ""
         self.service_states: dict[str, str] = {}
         self.runtime_devices: list[NetworkDns] = []
@@ -362,7 +425,7 @@ class DnsChecker:
         if self.use_sudo and privileged:
             command = ["sudo", "-n", *command]
         environment = dict(os.environ, LC_ALL="C", LANG="C")
-        if DEBUG_MODE:
+        if self.debug:
             CLIStyle.emit(f"Command: {shlex.join(command)}", "EXAMPLE", sys.stderr)
         try:
             result = subprocess.run(
@@ -901,57 +964,56 @@ class DnsChecker:
 
 def create_parser() -> ColoredArgumentParser:
     """Create the styled CLI with read-only defaults and explicit query tests."""
-    script_name = f"python3 {Path(sys.argv[0]).name}"
     parser = ColoredArgumentParser(
-        description="Inspect DNS managers, configuration sources, resolver routes, and optional queries.",
-        formatter_class=ColoredHelpFormatter,
+        title="DNS checker",
+        description="Inspect local DNS settings and optionally test name resolution.",
+        no_args="Inspect local DNS configuration without sending queries.",
         add_help=False,
-        epilog=create_example_text(
-            script_name,
-            [
-                ("Inspect local DNS configuration", ""),
-                ("Test name resolution", "--test example.com"),
-                ("Show complete command and configuration output", "--verbose"),
-                (
-                    "Inspect with noninteractive sudo and a longer timeout",
-                    "--sudo --timeout 30",
-                ),
-                ("Show diagnostic command details", "--log"),
-            ],
-            [
-                "Python 3.10+; standard library only. External tools are detected as available.",
-                "No configuration is changed. No queries are sent without --test.",
-                "--sudo uses sudo -n for inspection only and never prompts for a password.",
-                "Exit 0 means the report completed; individual failures appear as warnings.",
-                "Routes do not prove reachability. VPN/TUN and application DNS can change the upstream.",
-            ],
+        examples=(
+            ("Inspect local DNS configuration", ""),
+            ("Test name resolution", "--test example.com"),
+            ("Show complete command and configuration output", "--verbose"),
+            (
+                "Inspect with noninteractive sudo and a longer timeout",
+                "--sudo --timeout 30",
+            ),
+            ("Show diagnostic command details", "--log"),
+        ),
+        notes=(
+            "Python 3.10+; standard library only. External tools are detected as available.",
+            "No configuration is changed. No queries are sent without --test.",
+            "--sudo uses sudo -n for inspection only and never prompts for a password.",
+            "Exit 0 means the report completed; individual failures appear as warnings.",
+            "Routes do not prove reachability. VPN/TUN and application DNS can change the upstream.",
         ),
     )
     parser.add_argument("-h", "--help", action="help", help="Show this help and exit.")
-    parser.add_argument(
+    inspection = parser.add_argument_group("DNS inspection")
+    inspection.add_argument(
         "--sudo",
         action="store_true",
         help="Use noninteractive sudo for local inspection.",
     )
-    parser.add_argument(
+    inspection.add_argument(
         "--test",
         type=validate_domain,
         metavar="DOMAIN",
         help="Test the system resolver and each configured server.",
     )
-    parser.add_argument(
+    inspection.add_argument(
         "--timeout",
         type=positive_timeout,
         default=10.0,
         metavar="SECONDS",
         help="Maximum time per external command (default: 10 seconds).",
     )
-    parser.add_argument(
+    output = parser.add_argument_group("Output")
+    output.add_argument(
         "--log",
         action="store_true",
         help="Print commands and unexpected-error tracebacks.",
     )
-    parser.add_argument(
+    output.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -962,16 +1024,14 @@ def create_parser() -> ColoredArgumentParser:
 
 def main() -> int:
     """Run the CLI and distinguish fatal failures from report warnings."""
-    global DEBUG_MODE
     parser = create_parser()
     arguments = parser.parse_args()
-    DEBUG_MODE = arguments.log
     if arguments.sudo and not DnsChecker.find_command("sudo"):
         parser.error("sudo is unavailable.")
     try:
-        DnsChecker(arguments.timeout, arguments.sudo, arguments.verbose).report(
-            arguments.test
-        )
+        DnsChecker(
+            arguments.timeout, arguments.sudo, arguments.verbose, debug=arguments.log
+        ).report(arguments.test)
         return 0
     except FileNotFoundError as error:
         CLIStyle.emit(f"Error: File not found: {error}", "ERROR", sys.stderr)
@@ -982,7 +1042,7 @@ def main() -> int:
     except BrokenPipeError:
         return 0
     except Exception as error:
-        if DEBUG_MODE:
+        if arguments.log:
             traceback.print_exc()
         CLIStyle.emit(f"Error: {error}", "ERROR", sys.stderr)
         return 1

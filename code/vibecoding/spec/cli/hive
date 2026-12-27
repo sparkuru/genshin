@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+import argparse
+import json
+import os
+import shutil
+import sys
+import textwrap
+
+sys.dont_write_bytecode = True
+import hive_monitor  # noqa: E402
+
+GROUPS = {
+    "Local service": {
+        "Health and diagnostics": {
+            "status": "Show the local node and browser session",
+            "doctor": "Check the service and browser connection",
+            "logs": "Show recent service events",
+        },
+        "Browser access": {
+            "open": "Show the dashboard address",
+            "assist": "Preview a desktop handoff",
+        },
+    },
+    "Workers": {
+        "Activity": {
+            "ps": "Show a snapshot of the dispatch tree",
+            "watch": "Follow worker activity in a live tree",
+        },
+    },
+    "Network": {
+        "Peer connections": {
+            "peers": "List paired and discovered nodes",
+            "pair": "Preview a new peer connection",
+            "pairing-code": "Show a one-time pairing code",
+        },
+    },
+}
+COMMANDS = {
+    key: value
+    for groups in GROUPS.values()
+    for group in groups.values()
+    for key, value in group.items()
+}
+COMMANDS["tour"] = "Walk through the sample screens"
+SAMPLES = {
+    "status": [
+        ("Node", "atlas.local"),
+        ("Service", "✓ Running"),
+        ("Browser", "✗ Disconnected"),
+        ("Workspace", "studio"),
+        ("Peers", "2 online, 1 discovered"),
+    ],
+    "doctor": [
+        ("Service", "✓ Running on port 37889"),
+        ("Sessions", "! One OpenCode session needs attention"),
+        ("Browser", "✗ Connection timed out after 5 seconds"),
+        ("Desktop", "○ Optional check skipped"),
+    ],
+    "logs": [
+        ("09:41:02", "✓ Service started"),
+        ("09:41:04", "✓ Connected to luna"),
+        ("09:42:16", "! Retrying browser connection"),
+        ("09:42:21", "✗ Browser connection timed out"),
+    ],
+    "peers": [
+        ("luna", "✓ Paired and online"),
+        ("sol", "✓ Paired and online"),
+        ("iris", "○ Discovered nearby"),
+    ],
+    "open": [("Dashboard", "https://atlas.example.invalid/")],
+    "assist": [("Desktop", "✗ Browser unavailable")],
+    "pair": [("Peer", "iris"), ("Pairing", "✓ Connected to iris")],
+    "pairing-code": [("Code", "482 913"), ("Expires in", "5 minutes")],
+}
+NEXT = {
+    "status": [
+        ("hive doctor", "Inspect the connection"),
+        ("hive peers", "List nearby nodes"),
+    ],
+    "doctor": [
+        ("hive doctor --fix", "Reconnect failed sessions"),
+        ("hive logs", "Inspect recent events"),
+    ],
+    "peers": [("hive pair", "Connect to iris")],
+    "assist": [("hive doctor", "Check browser access")],
+}
+
+
+class CLIStyle:
+    """Render terminal text with semantic ANSI colors."""
+
+    @staticmethod
+    def color(value: str, code: int = 0) -> str:
+        """Respect terminal and plain-text output preferences."""
+        if (
+            not code
+            or not sys.stdout.isatty()
+            or "NO_COLOR" in os.environ
+            or os.getenv("TERM") == "dumb"
+        ):
+            return value
+        return f"\033[{code}m{value}\033[0m"
+
+    @classmethod
+    def line(cls, value: str, code: int = 0) -> str:
+        """Wrap prose without counting ANSI escapes."""
+        return cls.color(textwrap.fill(value, shutil.get_terminal_size().columns), code)
+
+    @classmethod
+    def section(
+        cls,
+        title: str,
+        rows: list[tuple[str, str]],
+        indent: int = 2,
+        group: bool = False,
+    ) -> str:
+        """Align descriptions or stack them on narrow terminals."""
+        width = shutil.get_terminal_size().columns
+        lines = ["", cls.color("  " + title if group else title, 36 if group else 1)]
+        column = max(21, indent + max(len(key) for key, _ in rows) + 2)
+        for key, value in rows:
+            label = " " * indent + cls.color(key, 36)
+            start = indent + 2 if width < 56 or column > width - 24 else column
+            gap = (
+                "\n" + " " * start
+                if start != column
+                else " " * (start - indent - len(key))
+            )
+            tone = {"✓": 32, "!": 33, "✗": 31, "○": 90}.get(value[0], 0)
+            body = ("\n" + " " * start).join(
+                textwrap.wrap(value, max(1, width - start))
+            )
+            lines.append(label + gap + cls.color(body, tone))
+        return "\n".join(lines)
+
+
+class ColoredArgumentParser(argparse.ArgumentParser):
+    """Display the command directory and contextual help."""
+
+    def format_help(self) -> str:
+        """Build help for the selected scope."""
+        name = self.prog.split()[-1]
+        parts = [CLIStyle.color("Hive 0.1.0", 36) + CLIStyle.color("  sample data", 90)]
+        if name == "hive":
+            parts.extend(
+                [
+                    CLIStyle.line("Usage: hive [command] [options]"),
+                    CLIStyle.line("Run hive to see the local overview.", 90),
+                ]
+            )
+            for scope, groups in GROUPS.items():
+                parts.append("\n" + CLIStyle.color(scope, 1))
+                for group, commands in groups.items():
+                    parts.append(
+                        CLIStyle.section(group, list(commands.items()), 4, True)
+                    )
+            parts.append(
+                CLIStyle.section(
+                    "Help",
+                    [
+                        ("hive tour", COMMANDS["tour"]),
+                        ("hive <cmd> -h", "Show command options and examples"),
+                        ("-h, --help", "List commands"),
+                        ("-v, --version", "Print the version"),
+                    ],
+                    4,
+                )
+            )
+        else:
+            parts.extend(
+                [CLIStyle.line(f"Usage: hive {name} [options]"), COMMANDS[name]]
+            )
+            options = [("-h, --help", "Show this help")]
+            examples = [(f"hive {name}", COMMANDS[name])]
+            if name == "doctor":
+                options.insert(0, ("--fix", "Preview a successful repair"))
+                examples.append(("hive doctor --fix", "Show the recovery report"))
+            if name in ("ps", "watch"):
+                options += [
+                    ("-v, --verbose", "Show worker, model and effort"),
+                    ("--json", "Print one snapshot"),
+                ]
+                examples.append((f"hive {name} -v", "Include worker details"))
+                if name == "watch":
+                    options.append(("-i SECONDS", "Refresh interval (default 2)"))
+                    parts.append(
+                        CLIStyle.section(
+                            "Keys",
+                            [
+                                ("↑ ↓", "Select a row"),
+                                ("← →", "Fold or expand"),
+                                ("Enter / Esc", "Inspect a job or return"),
+                                ("v / p / q", "Toggle details, pause or quit"),
+                            ],
+                        )
+                    )
+            elif name != "tour":
+                options.extend(
+                    [
+                        ("--json", "Print sample data as JSON"),
+                        ("--log", "Show sample events"),
+                    ]
+                )
+            parts.extend(
+                [
+                    CLIStyle.section("Options", options),
+                    CLIStyle.section("Examples", examples),
+                    "\n" + CLIStyle.line("Sample data only. No changes are saved.", 90),
+                ]
+            )
+        return "\n".join(parts) + "\n"
+
+    def error(self, message: str) -> None:
+        """Give a short recovery hint."""
+        self.exit(2, CLIStyle.color("✗ " + message, 31) + "\n  Try hive -h\n")
+
+
+def screen(name: str, fix: bool = False, raw: bool = False, log: bool = False) -> str:
+    """Return one independent sample screen."""
+    rows = SAMPLES[name]
+    if fix:
+        rows = [
+            ("Sessions", "✓ Reconnected 1 session"),
+            ("Browser", "✓ Connected in 240 ms"),
+        ]
+    if raw:
+        return json.dumps(
+            {
+                "demo": True,
+                "command": name,
+                "results": dict(rows),
+                **({"events": SAMPLES["logs"]} if log else {}),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    title = "Recovery" if fix else name.replace("-", " ").title()
+    result = (
+        CLIStyle.color("Hive 0.1.0", 36) + CLIStyle.color("  sample data", 90) + "\n"
+    )
+    result += CLIStyle.section(title, rows)
+    if log and name != "logs":
+        result += "\n" + CLIStyle.section("Events", SAMPLES["logs"])
+    if not fix and name in NEXT:
+        result += "\n" + CLIStyle.section("Suggestions", NEXT[name])
+    return result
+
+
+def main() -> int:
+    """Run a single preview or a guided tour."""
+    parser = ColoredArgumentParser(prog="hive")
+    parser.add_argument("-v", "--version", action="version", version="Hive 0.1.0")
+    sub = parser.add_subparsers(dest="command")
+    for name in COMMANDS:
+        child = sub.add_parser(name)
+        if name in ("ps", "watch"):
+            child.add_argument("-v", "--verbose", action="store_true")
+            child.add_argument("--json", action="store_true")
+            if name == "watch":
+                child.add_argument("-i", "--interval", type=float, default=2)
+        elif name != "tour":
+            child.add_argument("--json", action="store_true")
+            child.add_argument("--log", action="store_true")
+        if name == "doctor":
+            child.add_argument("--fix", action="store_true")
+    args = parser.parse_args()
+    if args.command in ("ps", "watch"):
+        try:
+            return hive_monitor.run(args)
+        except ValueError as exc:
+            parser.error(str(exc))
+    if args.command != "tour":
+        print(
+            screen(
+                args.command or "status",
+                getattr(args, "fix", False),
+                getattr(args, "json", False),
+                getattr(args, "log", False),
+            )
+        )
+        return 0
+    pages = [
+        ("-h", parser.format_help().rstrip()),
+        ("", screen("status")),
+        ("doctor -h", sub.choices["doctor"].format_help().rstrip()),
+        ("doctor", screen("doctor")),
+        ("doctor --fix", screen("doctor", True)),
+        ("peers", screen("peers")),
+        ("ps", hive_monitor.render_snapshot()),
+    ]
+    for index, (command, page) in enumerate(pages, 1):
+        print(CLIStyle.color(f"\n$ hive {command}".rstrip(), 90), page, sep="\n")
+        if index < len(pages) and sys.stdin.isatty() and sys.stdout.isatty():
+            if (
+                input(
+                    CLIStyle.color(
+                        f"\n{index}/{len(pages)}  Enter to continue · q to quit  ", 90
+                    )
+                ).strip()
+                == "q"
+            ):
+                break
+    else:
+        print(
+            CLIStyle.section("Suggestions", [("hive watch", "Explore the live tree")])
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, EOFError, BrokenPipeError):
+        sys.exit(0)
