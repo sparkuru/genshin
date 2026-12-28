@@ -1,0 +1,47 @@
+
+[36mapp-name[0m [2m·[0m [1minstall[0m
+
+[1mInstall location[0m
+  The directory already ends in app-name. Choose the final location.
+
+  [36m1.[0m ~/cargo/bin/app-name [2m(default)[0m
+  [36m2.[0m ~/cargo/bin/app-name/app-name
+
+  [2m↑↓ move   Enter accept   Esc cancel[0m
+  [36m❯ 1 Direct[0m   2 Nested
+
+[1mChanges[0m
+  [36mDirectory        [0m  ~/cargo/bin/app-name
+  [36mVersion          [0m  1.0.0
+
+  [36mcreate program   [0m  ~/cargo/bin/app-name/bin/app-name
+  [36mcreate link      [0m  ~/.local/bin/app-name
+  [2mkeep data        [0m  Settings and user files
+
+[1mConfirm changes?[0m [36m[y/N][0m y
+[32m✓[0m app-name install complete
+  [2mRun              [0m  [36m~/.local/bin/app-name --version[0m
+
+[36mapp-name[0m [2m·[0m [1minstall[0m
+
+[1mChanges[0m
+  [36mDirectory        [0m  ~/cargo/bin/app-name
+  [36mVersion          [0m  1.0.0
+
+  [33mreplace program  [0m  ~/cargo/bin/app-name/bin/app-name
+  [2mkeep link        [0m  ~/.local/bin/app-name
+  [2mkeep data        [0m  Settings and user files
+
+[32m✓[0m app-name install complete
+  [2mRun              [0m  [36m~/.local/bin/app-name --version[0m
+
+[36mapp-name[0m [2m·[0m [1muninstall[0m
+
+[1mChanges[0m
+  [36mDirectory        [0m  ~/cargo/bin/app-name
+
+  [33mremove program   [0m  ~/cargo/bin/app-name/bin/app-name
+  [33mremove link      [0m  ~/.local/bin/app-name
+  [2mkeep data        [0m  Settings and user files
+
+[32m✓[0m app-name uninstall complete

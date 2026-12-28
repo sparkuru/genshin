@@ -51,3 +51,8 @@ Linux 会注册到当前用户的应用菜单, macOS 的 app 放在 `--path` 指
 换路径用 `ELYTERMINAL_CONFIG_PATH` 或 `./sync.sh --path /path/to/settings.json`
 
 便携版用的是可执行文件旁边的 `data` 目录, 得手动指定里面的 `settings.json`
+
+## 目录和确认
+
+`--dir DIR` 追加 `elyterminal`。目录末尾重名时可选择直接使用或再追加一层。`--path PATH` 精确指定最终目录，两者互斥。
+交互时检查变更后输入 y，回车取消。自动化加 `--yes`，此时 `--dir` 始终追加名称。指定 `NO_COLOR=1` 可关闭颜色。

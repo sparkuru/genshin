@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """Read local Codex usage and estimate equivalent current API base costs.
 
 Python 3.10+, standard library only. Databases and rollouts are read-only.
@@ -9,7 +8,7 @@ No prompts, credentials, or usage records are sent over the network.
 import argparse
 import calendar
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
 import json
 import os
@@ -28,6 +27,11 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 
+DEFAULT_PERIOD = "7d"
+PERIOD_HELP = f"Use Nmin or Nh (positive integer N), {DEFAULT_PERIOD}, 1m (calendar month), or all"
+ROLLING_PERIOD = re.compile(r"([1-9][0-9]*)(min|h)")
+
+
 class CLIStyle:
     """Apply semantic colors only to interactive terminal output."""
 
@@ -36,7 +40,11 @@ class CLIStyle:
     @staticmethod
     def color(text: str, role: str = "CONTENT", stream: TextIO | None = None) -> str:
         """Respect redirection and NO_COLOR."""
-        if not (stream or sys.stdout).isatty() or "NO_COLOR" in os.environ:
+        if (
+            not (stream or sys.stdout).isatty()
+            or "NO_COLOR" in os.environ
+            or os.getenv("TERM") == "dumb"
+        ):
             return text
         return f"\033[{CLIStyle.COLORS[role]}m{text}\033[0m"
 
@@ -114,14 +122,26 @@ class ColoredArgumentParser(argparse.ArgumentParser):
         )
 
 
+def _period(value: str) -> str:
+    """Validate the CLI spelling without changing the period in the namespace."""
+    if value in (DEFAULT_PERIOD, "1m", "all"):
+        return value
+    if not ROLLING_PERIOD.fullmatch(value):
+        raise argparse.ArgumentTypeError(PERIOD_HELP)
+    return value
+
+
 def parser() -> argparse.ArgumentParser:
     """Define time selection and output options."""
     result = ColoredArgumentParser(
-        description="Codex local usage and current API-equivalent base cost (USD).",
+        description=(
+            "Codex local usage and current API-equivalent base cost (USD). "
+            f"With no time options, report the last {DEFAULT_PERIOD}."
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
-  python codex_usage.py --period 7d
-  python codex_usage.py --period 24h
+  python codex_usage.py --period 30min
+  python codex_usage.py --period 2h
   python codex_usage.py --period 1m
   python codex_usage.py --period all
   python codex_usage.py --since 2026-09-01 --until 2026-09-09
@@ -135,7 +155,7 @@ def parser() -> argparse.ArgumentParser:
   python codex_usage.py --update --show-price
 
 Notes:
-  Default: rolling 7 days. 1m means one calendar month, clamped at month end.
+  Rolling windows use elapsed time. 1m moves back one month, clamped at month end.
   Date-only --until includes the whole date; datetime --until is exclusive.
   Input includes cached/cache-write tokens; output includes reasoning tokens.
   Costs exclude long-context, Fast mode, regional and tool surcharges.
@@ -149,48 +169,52 @@ Notes:
   All custom rates are USD per million tokens; model names match exactly.
 """,
     )
-    result.add_argument("--period", choices=["24h", "7d", "1m", "all"])
-    result.add_argument("--since", metavar="ISO_DATE", help="Inclusive start date/time")
-    result.add_argument("--until", metavar="ISO_DATE", help="End date/time")
-    result.add_argument(
+    window = result.add_argument_group("Time range")
+    window.add_argument("--period", type=_period, metavar="PERIOD", help=PERIOD_HELP)
+    window.add_argument("--since", metavar="ISO_DATE", help="Inclusive start date/time")
+    window.add_argument("--until", metavar="ISO_DATE", help="End date/time")
+    window.add_argument(
         "--timezone",
         default=None,
         metavar="IANA_ZONE",
         help="Default: system local timezone",
     )
-    result.add_argument(
+    source = result.add_argument_group("Usage data")
+    source.add_argument(
         "--codex-home",
         type=Path,
         default=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser(),
     )
-    result.add_argument("--db", type=Path, help="Explicit state_N.sqlite database")
-    result.add_argument("--json", action="store_true", help="Machine-readable report")
-    result.add_argument("--offline", action="store_true", help="Do not fetch prices")
-    result.add_argument(
+    source.add_argument("--db", type=Path, help="Explicit state_N.sqlite database")
+    pricing = result.add_argument_group("Pricing")
+    pricing.add_argument("--offline", action="store_true", help="Do not fetch prices")
+    pricing.add_argument(
         "--update",
         action="store_true",
         help="Update the official price cache and exit without reading usage",
     )
-    result.add_argument(
+    pricing.add_argument(
         "--show-price",
         action="store_true",
         help="Show all model prices and exit without reading usage",
     )
-    result.add_argument(
+    pricing.add_argument(
         "--prices-file",
         type=Path,
         help="Use a custom price JSON instead of official prices",
     )
-    result.add_argument(
+    pricing.add_argument(
         "--price-cache",
         type=Path,
         default=Path(__file__).resolve().with_name("prices-cache.json"),
     )
-    result.add_argument("--log", action="store_true", help="Show traceback on failure")
-    result.add_argument(
+    output = result.add_argument_group("Output")
+    output.add_argument("--json", action="store_true", help="Machine-readable report")
+    output.add_argument("--log", action="store_true", help="Show traceback on failure")
+    output.add_argument(
         "--no-progress", action="store_true", help="Disable progress on stderr"
     )
-    result.add_argument(
+    output.add_argument(
         "--details",
         action="store_true",
         help="Show price table, metadata and full counting notes",
@@ -198,7 +222,7 @@ Notes:
     return result
 
 
-def parse_date(value: str, zone: Any) -> datetime:
+def parse_date(value: str, zone: tzinfo | None) -> datetime:
     """Interpret naive dates in the chosen timezone."""
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return parsed.replace(tzinfo=zone) if parsed.tzinfo is None else parsed
@@ -216,8 +240,10 @@ def time_window(
     if args.since or args.until:
         start = parse_date(args.since, now.tzinfo) if args.since else None
     else:
-        start = preset_start(args.period or "7d", now)
-    if start is not None and start >= end:
+        start = preset_start(args.period or DEFAULT_PERIOD, now)
+    if start is not None and start.astimezone(timezone.utc) >= end.astimezone(
+        timezone.utc
+    ):
         raise ValueError("Start must precede end")
     return start, end
 
@@ -233,13 +259,19 @@ def preset_start(period: str, now: datetime) -> datetime | None:
             month=month,
             day=min(now.day, calendar.monthrange(year, month)[1]),
         )
-    hours = 24 if period == "24h" else 168
-    return (now.astimezone(timezone.utc) - timedelta(hours=hours)).astimezone(
-        now.tzinfo
-    )
+    if period == DEFAULT_PERIOD:
+        duration = timedelta(days=7)
+    else:
+        match = ROLLING_PERIOD.fullmatch(period)
+        if not match:
+            raise ValueError(PERIOD_HELP)
+        amount, unit = match.groups()
+        duration = timedelta(minutes=int(amount) * (60 if unit == "h" else 1))
+    # Subtract in UTC so a repeated local hour still counts as elapsed time.
+    return (now.astimezone(timezone.utc) - duration).astimezone(now.tzinfo)
 
 
-def local_zone() -> Any:
+def local_zone() -> tzinfo | None:
     """Preserve local daylight-saving rules when the OS exposes zoneinfo."""
     configured = os.environ.get("TZ", "").lstrip(":")
     if configured and not configured.startswith("/"):
@@ -988,7 +1020,7 @@ def main() -> int:
         progress.finish("Failed")
         if args.log:
             traceback.print_exc()
-        sys.stderr.write(CLIStyle.color(f"Error: {error}", "ERROR") + "\n")
+        sys.stderr.write(CLIStyle.color(f"Error: {error}", "ERROR", sys.stderr) + "\n")
         return 1
 
 

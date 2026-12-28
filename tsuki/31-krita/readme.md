@@ -21,6 +21,10 @@ Windows 的 `笔和触控` 里关掉 `按住进行右键单击`, 备份时是 `H
 `WTabletServicePro` 手动启动, 插上 USB 数位板自动启动, 没配拔掉时停止
 触发器用的是上面的设备 ID, 换型号得重新看一下
 
+## 安装目录
+
+`install-krita.ps1 -ArchivePath FILE -Dir D:\software` 会追加 `krita`。若目录末尾已是 krita，交互时会列出两个落点。精确路径使用 `-Path` 或原来的 `-Destination`。无人值守加 `-Yes`，此时 `-Dir` 始终追加名称。目标父目录需已存在。
+
 ## 下载
 
 这里没放安装包

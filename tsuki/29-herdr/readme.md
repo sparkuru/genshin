@@ -5,39 +5,16 @@ paste this
 Help me understand and set up Herdr. Read https://herdr.dev/agent-guide.md first, then walk me through it step by step.
 ```
 
-## usage
+## 安装
 
 ```bash
-./install-herdr.sh --path /home/wkyuu/cargo/bin/herdr --force
+./install.sh --dir "$HOME/cargo/bin"
+./install.sh --uninstall --path "$HOME/cargo/bin/herdr"
 ```
 
-```text
-  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
-                                 Dload  Upload   Total   Spent    Left  Speed
-100  3085  100  3085    0     0   9862      0 --:--:-- --:--:-- --:--:--  9887
+原入口 `install-herdr.sh` 仍可使用。已有普通安装可用 `--force` 更新。自定义 releases 链接交给原有版本管理工具维护。
 
-      ,ww
-     wWWWWWWW_)  herdr installer
-     `WWWWWW'    herdr.dev
-      II  II
-
-  > detected linux/x86_64
-  > fetching latest release manifest...
-  > downloading v0.7.4...
-  > installed herdr to /home/wkyuu/cargo/bin/herdr/herdr
-
-  ! /home/wkyuu/cargo/bin/herdr is not in your PATH
-  add it to your shell config:
-
-    export PATH="/home/wkyuu/cargo/bin/herdr:$PATH"
-
-
-  > ready. run 'herdr' to get started.
-
-herdr installation complete
-  Binary:  /home/wkyuu/cargo/bin/herdr/herdr
-  Command: /home/wkyuu/.local/bin/herdr
-```
+Windows 沿用 `install-herdr.ps1`，`-Dir` 追加 Herdr，`-Path` 等同于 `-InstallRoot`，无人值守使用 `-Yes`。
 
 ## sync config
 
@@ -56,3 +33,8 @@ only the marked section changes. drop `--force` if the config is new or already 
 `terminal.kitty_graphics = false` affects **every program** on that Herdr server
 
 `./sync.sh` won't restart Herdr. restart the server or reconnect its client, then restart Codex
+
+## 目录和确认
+
+`--dir DIR` 追加 `herdr`。目录末尾重名时可选择直接使用或再追加一层。`--path PATH` 精确指定最终目录，两者互斥。
+交互时检查变更后输入 y，回车取消。自动化加 `--yes`，此时 `--dir` 始终追加名称。指定 `NO_COLOR=1` 可关闭颜色。

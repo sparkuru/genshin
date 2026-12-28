@@ -10,6 +10,8 @@ with HERDR_HOME and -InstallDir contained below InstallRoot. Only the current
 user's PATH is changed; machine-wide locations are not used.
 
 .EXAMPLE
+.\install-herdr.ps1 -Dir C:\Tools -Yes
+.EXAMPLE
 .\install-herdr.ps1
 
 .EXAMPLE
@@ -27,18 +29,90 @@ param(
     [ValidateSet('stable', 'preview')]
     [string]$Channel = 'stable',
 
-    [string]$InstallRoot,
+    [Alias('Path')][string]$InstallRoot,
 
     [ValidateRange(1, 10)]
     [int]$Retain = 3,
 
     [switch]$Uninstall,
 
-    [switch]$Force
+    [switch]$Force,
+    [string]$Dir,
+    [switch]$Yes
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# Keep the UI local so the installer remains a standalone Windows PowerShell 5.1 script.
+$installConsole = $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected -and
+    -not [Console]::IsOutputRedirected -and -not ([Environment]::GetCommandLineArgs() -match '^-NonI(nteractive)?$')
+$installColor = $installConsole -and $env:TERM -ne 'dumb' -and -not (Test-Path Env:NO_COLOR)
+$nativeConfirm = $PSBoundParameters.ContainsKey('Confirm')
+
+function Write-InstallLine {
+    param([string]$Label, [string]$Value, [string]$Tone = 'Cyan')
+    $style = @{}
+    if ($installColor) { $style.ForegroundColor = $Tone }
+    if (-not $Value) { Write-Host $Label @style; return }
+    if ($installConsole -and [Console]::WindowWidth -lt 56) {
+        Write-Host "  $Label" @style
+        Write-Host "    $Value"
+    } else {
+        Write-Host ('  {0,-17}  ' -f $Label) @style -NoNewline
+        Write-Host $Value
+    }
+}
+
+function Resolve-InstallDirectory {
+    param([string]$Parent, [string]$Name, [string]$Marker)
+    if ([string]::IsNullOrWhiteSpace($Parent) -or $Parent -match '[\x00-\x1f]') { throw 'Invalid -Dir.' }
+    $base = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Parent)
+    $nested = Join-Path $base $Name
+    $direct = $base.TrimEnd('\', '/')
+    if ($Yes -or $WhatIfPreference -or [IO.Path]::GetFileName($direct) -ine $Name) { return $nested }
+    if ($Marker) {
+        if (Test-Path -LiteralPath (Join-Path $nested $Marker) -PathType Leaf) { return $nested }
+        if (Test-Path -LiteralPath (Join-Path $direct $Marker) -PathType Leaf) { return $direct }
+    }
+    Write-Host 'Install location'
+    Write-InstallLine '1. Direct' "$direct (default)"
+    Write-InstallLine '2. Nested' $nested
+    if ($installColor -and [Console]::WindowWidth -ge 32) {
+        Write-InstallLine 'Up/Down move   Enter accept   Esc cancel' '' DarkGray
+        $choice = 1
+        while ($true) {
+            Write-Host "`r  > $choice " -ForegroundColor Cyan -NoNewline
+            $key = [Console]::ReadKey($true).Key
+            if ($key -eq 'Enter') { Write-Host; break }
+            if ($key -eq 'Escape') { Write-Host; throw 'Cancelled' }
+            if ($key -in 'UpArrow', 'DownArrow') { $choice = 3 - $choice }
+            elseif ($key -in 'D1', 'NumPad1') { $choice = 1 }
+            elseif ($key -in 'D2', 'NumPad2') { $choice = 2 }
+            else { Write-Host; throw 'Choose 1 or 2.' }
+        }
+    } else {
+        $choice = Read-Host 'Choice [1/2, default 1]'
+        if ($null -eq $choice) { throw 'Confirmation required. Use -Yes for unattended installation.' }
+        if ($choice -eq '') { $choice = '1' }
+    }
+    if ($choice -eq '1') { return $direct }
+    if ($choice -eq '2') { return $nested }
+    throw 'Choose 1 or 2.'
+}
+
+function Show-InstallChanges {
+    param([string]$Name, [string]$Verb, [string]$Location, [string]$Note)
+    Write-InstallLine $Name
+    Write-Host 'Changes'
+    $tone = if ($Verb -eq 'create') { 'Cyan' } else { 'Yellow' }
+    Write-InstallLine "$Verb program" $Location $tone
+    Write-InstallLine 'Details' $Note DarkGray
+    # Preserve unattended legacy calls and explicit PowerShell confirmation preferences.
+    if ($Yes -or $WhatIfPreference -or $nativeConfirm -or (-not $installConsole -and -not $Dir)) { return }
+    if ((Read-Host 'Confirm changes? [y/N]') -notin 'y', 'yes') { throw 'Cancelled' }
+}
+
 $ProgressPreference = 'SilentlyContinue'
 
 $InstallerUrl = 'https://herdr.dev/install.ps1'
@@ -340,7 +414,12 @@ function Install-Herdr {
         } elseif ((@(Get-ChildItem -LiteralPath $Layout.Root -Force)).Count -ne 0) {
             throw "Refusing to manage a non-empty, unmarked directory: $($Layout.Root)"
         }
-    } else {
+    }
+    $verb = if (Test-Path -LiteralPath $Layout.MarkerPath) { 'replace' } else { 'create' }
+    Show-InstallChanges 'Herdr' $verb $Layout.Root "Channel $Channel. Register $($Layout.VisibleBin) on user PATH."
+    if (-not $nativeConfirm) { $ConfirmPreference = 'None' }
+    if (-not $PSCmdlet.ShouldProcess($Layout.Root, 'Install Herdr and update user PATH')) { return }
+    if (-not (Test-Path -LiteralPath $Layout.Root)) {
         New-Item -ItemType Directory -Path $Layout.Root -Force | Out-Null
     }
 
@@ -403,10 +482,9 @@ function Install-Herdr {
         }
 
         Write-Host ''
-        Write-Host 'Herdr installed successfully.'
-        Write-Host "  Managed root: $($Layout.Root)"
-        Write-Host "  Binary:       $installedExecutable"
-        Write-Host "  Command bin:  $($Layout.VisibleBin)"
+        Write-InstallLine 'Installed' $Layout.Root Green
+        Write-InstallLine 'Binary' $installedExecutable
+        Write-InstallLine 'Command bin' $Layout.VisibleBin
         Write-Host '  Open a new PowerShell window before running: herdr'
     } finally {
         if (Test-Path -LiteralPath $tempDir) {
@@ -426,7 +504,9 @@ function Uninstall-Herdr {
     Assert-RegularDirectory $Layout.Root
     $null = Read-Marker -Root $Layout.Root -Require
 
-    if (-not $Force -and -not $PSCmdlet.ShouldProcess(
+    Show-InstallChanges 'Herdr' 'remove' $Layout.Root 'Remove managed files and user PATH entries.'
+    if (-not $nativeConfirm -and ($Yes -or $Force -or $installConsole -or $Dir)) { $ConfirmPreference = 'None' }
+    if (-not $PSCmdlet.ShouldProcess(
             $Layout.Root,
             'remove the Herdr-managed files and user PATH entries'
         )) {
@@ -452,7 +532,7 @@ function Uninstall-Herdr {
         }
     }
 
-    Write-Host 'Herdr uninstalled from the managed root.'
+    Write-InstallLine 'Removed' $Layout.Root Green
     Write-Host 'Open a new PowerShell window to receive the updated user PATH.'
 }
 
@@ -460,6 +540,10 @@ if ($env:OS -ne 'Windows_NT') {
     throw 'This script supports Windows only.'
 }
 
+if ($PSBoundParameters.ContainsKey('Dir')) {
+    if ($PSBoundParameters.ContainsKey('InstallRoot')) { throw 'Use either -Dir or -Path.' }
+    $InstallRoot = Resolve-InstallDirectory $Dir 'Herdr' '.herdr-wrapper.json'
+}
 if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
         throw 'LOCALAPPDATA is not set; pass -InstallRoot explicitly.'

@@ -18,6 +18,14 @@ Sync everything or pick one target at a time
 | `repo sync extensions` | Replace `config/extensions.txt` with sorted, unique installed IDs. No extensions installed? This writes an empty file |
 | `update extensions` | Check Open VSX and install newer or missing extensions. Windows also accepts `update extension` |
 
+## Installer entry points
+
+On Linux and macOS, use `./install.sh --archive FILE --dir PARENT` or `./install.sh --uninstall --path PATH`. The launcher selects the platform script below. Keep both files together. The original scripts still handle sync and upgrade.
+
+`--dir` appends `vscodium` on Linux or `VSCodium.app` on macOS. If the last component already matches, choose the final location before confirming. `--path` is exact. For automation use `--yes`, which always appends the name to `--dir`.
+
+Windows uses `-Dir`, `-Path` and `-Yes` with `windows-vscodium.ps1`. The appended folder is `VSCodium`.
+
 ## Linux
 
 ```bash

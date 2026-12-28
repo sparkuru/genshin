@@ -1,78 +1,183 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# Standalone installer UI. See spec/installer/DESIGN.md.
+ui_init() {
+	ui_accent='' ui_strong='' ui_muted='' ui_green='' ui_yellow='' ui_red='' ui_reset=''
+	ui_menu=false ui_compact=false
+	local rows cols
+	if [[ -t 1 ]] && read -r rows cols < <(stty size 2>/dev/null); then
+		if ((cols > 0 && cols < 56)); then ui_compact=true; fi
+		if ((cols >= 32 && rows >= 6)); then ui_menu=true; fi
+	fi
+	if [[ ! -t 0 || ! -t 1 || ${TERM:-dumb} == dumb || ${NO_COLOR+x} ]]; then
+		ui_menu=false
+		return 0
+	fi
+	ui_accent=$'\e[36m' ui_strong=$'\e[1m' ui_muted=$'\e[2m' ui_reset=$'\e[0m'
+	ui_green=$'\e[32m' ui_yellow=$'\e[33m' ui_red=$'\e[31m'
+}
+ui_title() { printf '\n%s%s%s %s·%s %s%s%s\n' "$ui_accent" "$1" "$ui_reset" "$ui_muted" "$ui_reset" "$ui_strong" "$2" "$ui_reset"; }
+ui_heading() { printf '\n%s%s%s\n' "$ui_strong" "$1" "$ui_reset"; }
+ui_row() {
+	local value=$2
+	case $value in "$HOME"/*) value=\~"/${value#"$HOME"/}" ;; esac
+	if "$ui_compact"; then
+		printf '  %s%s%s\n    %s\n' "${3-$ui_accent}" "$1" "$ui_reset" "$value"
+	else
+		printf '  %s%-17s%s  %s\n' "${3-$ui_accent}" "$1" "$ui_reset" "$value"
+	fi
+}
+ui_change() {
+	local tone=$ui_accent
+	case $1 in
+	replace | remove) tone=$ui_yellow ;;
+	keep) tone=$ui_muted ;;
+	esac
+	ui_row "$1 $2" "$3" "$tone"
+}
+ui_ok() { printf '%s✓%s %s\n' "$ui_green" "$ui_reset" "$*"; }
+ui_diag() {
+	local color=$1 end=$ui_reset
+	if [[ ! -t 2 ]]; then color='' end=''; fi
+	printf '%s%s%s %s\n' "$color" "$2" "$end" "$3" >&2
+}
+ui_warn() { ui_diag "$ui_yellow" '!' "$*"; }
+ui_error() { ui_diag "$ui_red" '✗' "$*"; }
+ui_cancel() {
+	ui_diag "$ui_muted" '○' 'Cancelled'
+	exit 1
+}
+ui_ask() {
+	printf '%s%s%s %s%s%s ' "$ui_strong" "$1" "$ui_reset" "$ui_accent" "$2" "$ui_reset"
+	IFS= read -r ui_answer || {
+		ui_error 'Input required. Use --yes for unattended operation.'
+		exit 1
+	}
+	if [[ ! -t 0 ]]; then printf '\n'; fi
+}
+ui_confirm() {
+	printf '\n'
+	if [[ $1 != true ]]; then
+		ui_ask 'Confirm changes?' '[y/N]'
+		case $ui_answer in y | Y | [Yy][Ee][Ss]) ;; *) ui_cancel ;; esac
+	fi
+}
+ui_location() {
+	local slug=$1 exact=$2 parent=$3 fallback=$4 yes_mode=$5 removing=$6
+	local choice=1 key seq dir
+	if [[ -n $exact && -n $parent ]]; then
+		ui_error 'Choose either --path or --dir.'
+		exit 2
+	fi
+	if [[ -z $exact && -z $parent ]]; then
+		if [[ $yes_mode != true && $removing != true && -t 0 && -t 1 ]]; then
+			printf '  Install into <directory>/%s\n' "$slug"
+			ui_ask '  Parent directory' "[Enter for $fallback]"
+			parent=$ui_answer
+		fi
+		if [[ ! $parent ]]; then exact=$fallback; fi
+	fi
+	dir=${exact:-$parent}
+	if [[ ! $dir || $dir =~ [[:cntrl:]] ]]; then
+		ui_error 'Invalid directory.'
+		exit 2
+	fi
+	case $dir in '~') dir=$HOME ;; \~/*) dir=$HOME/${dir:2} ;; /*) ;; *) dir=$PWD/$dir ;; esac
+	while [[ $dir != / && ($dir == */ || $dir == */.) ]]; do
+		dir=${dir%/.}
+		dir=${dir%/}
+	done
+	ui_root=${dir:-/}
+	if [[ ! $exact ]]; then
+		ui_root=${dir%/}/$slug
+		if [[ ${dir##*/} == "$slug" && $yes_mode != true && $removing != true ]]; then
+			ui_heading 'Install location'
+			printf '  The directory already ends in %s. Choose the final location.\n\n' "$slug"
+			printf '  %s1.%s %s %s(default)%s\n  %s2.%s %s\n' "$ui_accent" "$ui_reset" "$dir" "$ui_muted" "$ui_reset" "$ui_accent" "$ui_reset" "$ui_root"
+			if "$ui_menu"; then
+				printf '\n  %s↑↓ move   Enter accept   Esc cancel%s\n' "$ui_muted" "$ui_reset"
+				while :; do
+					if [[ $choice == 1 ]]; then
+						printf '\r  %s❯ 1 Direct%s   2 Nested ' "$ui_accent" "$ui_reset"
+					else
+						printf '\r    1 Direct %s❯ 2 Nested%s' "$ui_accent" "$ui_reset"
+					fi
+					IFS= read -rsn1 key || {
+						printf '\n'
+						ui_cancel
+					}
+					case $key in
+					'') break ;;
+					1 | 2) choice=$key ;;
+					$'\e')
+						IFS= read -rsn2 -t 1 seq || {
+							printf '\n'
+							ui_cancel
+						}
+						case $seq in '[A' | '[B' | OA | OB) choice=$((3 - choice)) ;; *) ui_cancel ;; esac
+						;;
+					*) ui_cancel ;;
+					esac
+				done
+				printf '\n'
+			else
+				ui_ask '  Choice' '[1/2, default 1]'
+				case $ui_answer in '' | 1) ;; 2) choice=2 ;; *)
+					ui_error 'Choose 1 or 2.'
+					exit 2
+					;;
+				esac
+			fi
+			if [[ $choice == 1 ]]; then ui_root=$dir; fi
+		fi
+	fi
+	if [[ $ui_root == / || $ui_root == "$HOME" ]]; then
+		ui_error 'Unsafe installation directory.'
+		exit 1
+	fi
+}
+# End standalone installer UI.
+
 usage() {
-	printf 'Usage: %s COMMAND [TARGET] [OPTIONS]\n' "${0##*/}" >&2
-	printf '  install --archive FILE --path DIR [--force]\n' >&2
-	printf '  remove --path DIR\n' >&2
-	printf '  local sync [settings|keybindings|extensions]   Repository -> local (default: all)\n' >&2
-	printf '  repo sync [settings|keybindings|extensions]    Local -> repository (default: all)\n' >&2
-	printf '  update extensions [--check] [--extensions-dir DIR]\n' >&2
+	ui_title VSCodium help
+	ui_heading Usage
+	ui_row install '--archive FILE [--path DIR | --dir PARENT] [--force] [--yes]'
+	ui_row remove '[--path DIR | --dir PARENT] [--yes]'
+	ui_row 'local sync' '[settings|keybindings|extensions]   Repository -> local'
+	ui_row 'repo sync' '[settings|keybindings|extensions]   Local -> repository'
+	ui_row 'update extensions' '[--check] [--extensions-dir DIR]'
 }
 
 # Keep command state and EXIT traps local to each invocation.
 install_application() (
 set -Eeuo pipefail
 
-readonly SCRIPT_NAME=${0##*/}
-readonly STYLE_RESET=$'\033[0m'
-readonly STYLE_SUB_TITLE=$'\033[1;32m'
-readonly STYLE_CONTENT=$'\033[1;37m'
-readonly STYLE_SUCCESS=$'\033[1;36m'
-readonly STYLE_WARNING=$'\033[1;33m'
-readonly STYLE_ERROR=$'\033[1;31m'
-
 archive_path=''
 install_dir=''
+parent_dir=''
+yes=false
 force=false
 uninstall=false
 tmp_dir=''
+new_cmd=false
+new_app=false
+committed=false
 
 usage() {
-	printf 'Usage:\n' >&2
-	printf '  %s install --archive <archive.tar.gz> --path <installation-directory> [--force]\n' "$SCRIPT_NAME" >&2
-	printf '  %s remove --path <installation-directory>\n' "$SCRIPT_NAME" >&2
-	printf '\nInstall or remove VSCodium plus its command link and desktop entry.\n' >&2
-	printf '\nOptions:\n' >&2
-	printf '  --archive <file>     VSCodium Linux tar.gz archive (required for installation).\n' >&2
-	printf '  --path <directory>   Installation directory (required).\n' >&2
-	printf '  --force              Replace an existing installation and managed integration files.\n' >&2
-	printf '  --help               Show this help message.\n' >&2
+	ui_title VSCodium help
+	ui_heading Usage
+	ui_row install '--archive FILE [--path DIR | --dir PARENT] [--force] [--yes]'
+	ui_row remove '[--path DIR | --dir PARENT] [--yes]'
+	ui_heading Options
+	ui_row '--archive FILE' 'Trusted VSCodium Linux tar.gz package'
+	ui_row '--path DIR' 'Exact installation directory'
+	ui_row '--dir PARENT' 'Append vscodium to this directory'
+	ui_row '--force' 'Replace a verified installation'
+	ui_row '--yes' 'Skip prompts and use --dir literally as a parent'
 }
 
-color_text() {
-	local style=$1
-	local text=$2
-
-	if [[ -n "${NO_COLOR:-}" || ! -t 1 ]]; then
-		printf '%s' "$text"
-		return
-	fi
-
-	printf '%s%s%s' "$style" "$text" "$STYLE_RESET"
-}
-
-print_line() {
-	color_text "$1" "$2"
-	printf '\n'
-}
-
-die() {
-	if [[ -n "${NO_COLOR:-}" || ! -t 2 ]]; then
-		printf 'Error: %s\n' "$*" >&2
-	else
-		printf '%sError: %s%s\n' "$STYLE_ERROR" "$*" "$STYLE_RESET" >&2
-	fi
-	exit 1
-}
-
-warn() {
-	if [[ -n "${NO_COLOR:-}" || ! -t 2 ]]; then
-		printf 'Warning: %s\n' "$*" >&2
-	else
-		printf '%sWarning: %s%s\n' "$STYLE_WARNING" "$*" "$STYLE_RESET" >&2
-	fi
-}
+die() { ui_error "$*"; exit 1; }
 
 require_command() {
 	command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
@@ -81,6 +186,17 @@ require_command() {
 # shellcheck disable=SC2317 # Invoked indirectly by the EXIT trap in this subshell.
 cleanup() {
 	if [[ -n "$tmp_dir" && -d "$tmp_dir" ]]; then
+		if ! "$committed"; then
+			if "$new_cmd" && is_managed_link "$HOME/.local/bin/codium" "$install_dir/bin/codium"; then
+				unlink "$HOME/.local/bin/codium" || ui_warn 'Check the codium command link.'
+			fi
+			if "$new_app"; then
+				mv -T -- "$install_dir" "$tmp_dir/failed" || { ui_warn "Recovery files kept in $tmp_dir"; return 1; }
+			fi
+			if [[ -d $tmp_dir/old ]]; then
+				mv -T -- "$tmp_dir/old" "$install_dir" || { ui_warn "Recovery files kept in $tmp_dir"; return 1; }
+			fi
+		fi
 		rm -rf -- "$tmp_dir"
 	fi
 }
@@ -94,12 +210,12 @@ parse_arguments() {
 			archive_path=$2
 			shift 2
 			;;
-		--path)
-			[[ $# -ge 2 ]] || die '--path requires a directory'
-			[[ -z "$install_dir" ]] || die '--path may only be specified once'
-			install_dir=$2
+		--path | --dir)
+			[[ $# -ge 2 && -n $2 && $2 != -* && -z $install_dir && -z $parent_dir ]] || { ui_error 'Specify one location with a value.'; exit 2; }
+			if [[ $1 == --path ]]; then install_dir=$2; else parent_dir=$2; fi
 			shift 2
 			;;
+		--yes) yes=true; shift ;;
 		--force)
 			force=true
 			shift
@@ -118,29 +234,23 @@ parse_arguments() {
 		esac
 	done
 
-	[[ -n "$install_dir" ]] || die 'an installation directory is required; pass --path <directory>'
 	[[ "$uninstall" == false || "$force" == false ]] || die '--force cannot be used with --uninstall'
 	[[ "$uninstall" == true || -n "$archive_path" ]] || die 'an archive is required; pass --archive <archive.tar.gz>'
 }
 
 resolve_paths() {
-	if [[ "$install_dir" != /* ]]; then
-		install_dir=$PWD/$install_dir
+	local action=install linked
+	if "$uninstall"; then action=uninstall; fi
+	ui_title VSCodium "$action"
+	if [[ -z $install_dir && -z $parent_dir && -L $HOME/.local/bin/codium ]]; then
+		linked=$(readlink -- "$HOME/.local/bin/codium")
+		if [[ $linked == /*/bin/codium && -x ${linked%/bin/codium}/codium ]]; then install_dir=${linked%/bin/codium}; fi
 	fi
-	install_dir=${install_dir%/}
-	[[ -n "$install_dir" && "$install_dir" != '.' && "$install_dir" != '/' ]] || die 'refusing to use the filesystem root as the installation directory'
-
-	if [[ -n "$archive_path" && "$archive_path" != /* ]]; then
-		archive_path=$PWD/$archive_path
-	fi
-}
-
-assert_replaceable() {
-	local path=$1
-
-	if [[ -e "$path" || -L "$path" ]]; then
-		[[ "$force" == true ]] || die "path already exists: $path (pass --force to replace it)"
-	fi
+	ui_location vscodium "$install_dir" "$parent_dir" "$HOME/cargo/bin/vscodium" "$yes" "$uninstall"
+	install_dir=$(realpath -ms -- "$ui_root")
+	[[ $(realpath -m -- "$install_dir") == "$install_dir" ]] || die "Use a physical installation path."
+	[[ $install_dir != / && $install_dir != "$HOME" && ! -L $install_dir ]] || die 'Unsafe installation directory'
+	if [[ -n $archive_path && $archive_path != /* ]]; then archive_path=$PWD/$archive_path; fi
 }
 
 is_managed_link() {
@@ -151,16 +261,17 @@ is_managed_link() {
 }
 
 is_managed_desktop_entry() {
-	local desktop_file=$1
-	local executable=$2
-
-	grep -Fqx 'Name=VSCodium' "$desktop_file" && grep -Fqx "Exec=$executable %F" "$desktop_file"
+	local file=$1 executable=$2 icon=$install_dir/resources/app/resources/linux/code.png
+	[[ -f $file && ! -L $file ]] || return 1
+	[[ -f $icon ]] || icon=vscodium
+	cmp -s "$file" <(write_desktop_entry /dev/stdout "$executable" "$icon")
 }
 
 write_desktop_entry() {
 	local desktop_file=$1
 	local executable=$2
 	local icon=$3
+	if [[ $executable == *' '* ]]; then executable="\"$executable\""; fi
 
 	cat >"$desktop_file" <<EOF
 [Desktop Entry]
@@ -178,86 +289,109 @@ X-VSCodium-Installed-By=unix-vscodium.sh
 EOF
 }
 
+plan_vscodium() {
+	local bin_link=$1 desktop_file=$2
+	program_action=create
+	link_action=create
+	desktop_action=create
+	if [[ -e $install_dir || -L $install_dir ]]; then
+		[[ -d $install_dir && ! -L $install_dir ]] || die "Not an application directory: $install_dir"
+		if [[ -n $(ls -A -- "$install_dir") ]]; then
+			[[ -x $install_dir/codium && -x $install_dir/bin/codium ]] || die "Unmanaged directory: $install_dir"
+			if ! grep -qsFx vscodium-v1 "$install_dir/.vscodium-install"; then
+				if ! is_managed_link "$bin_link" "$install_dir/bin/codium" ||
+					! grep -qsE '^X-VSCodium-Installed-By=(unix|install)-vscodium.sh$' "$desktop_file"; then
+					die "Cannot verify VSCodium ownership: $install_dir"
+				fi
+			fi
+			[[ ! -e $install_dir/data && ! -L $install_dir/data ]] || die "Move portable user data aside first: $install_dir/data"
+			program_action=replace
+		fi
+	fi
+	if "$uninstall"; then
+		[[ $program_action == replace ]] || die "VSCodium not found: $install_dir"
+		program_action=remove
+		link_action=keep
+		desktop_action=keep
+	else
+		[[ -f $archive_path ]] || die "Archive not found: $archive_path"
+		[[ $program_action == create || $force == true ]] || die 'Use --force to replace this installation.'
+	fi
+	if [[ -e $bin_link || -L $bin_link ]]; then
+		if is_managed_link "$bin_link" "$install_dir/bin/codium"; then
+			link_action=keep
+			if "$uninstall"; then link_action=remove; fi
+		elif ! "$uninstall"; then
+			die "Existing command belongs to another installation: $bin_link"
+		fi
+	fi
+	if [[ -e $desktop_file || -L $desktop_file ]]; then
+		if is_managed_desktop_entry "$desktop_file" "$install_dir/codium"; then
+			desktop_action=$program_action
+		else
+			desktop_action=keep
+		fi
+	fi
+}
+
+review_vscodium() {
+	local bin_link=$1 desktop_file=$2 plan
+	plan_vscodium "$bin_link" "$desktop_file"
+	plan="$program_action $link_action $desktop_action"
+	ui_heading Changes
+	if ! "$uninstall"; then ui_row Archive "$archive_path"; fi
+	ui_change "$program_action" program "$install_dir"
+	ui_change "$link_action" command "$bin_link"
+	ui_change "$desktop_action" desktop "$desktop_file"
+	ui_change keep data 'Settings and extensions'
+	ui_confirm "$yes"
+	plan_vscodium "$bin_link" "$desktop_file"
+	[[ $plan == "$program_action $link_action $desktop_action" ]] || die 'Installation changed. Review it again.'
+}
+
 uninstall_vscodium() {
-	local bin_link=$1
-	local desktop_file=$2
-	local cli_executable desktop_executable command_link_removed desktop_entry_removed
-
-	[[ -d "$install_dir" && ! -L "$install_dir" ]] || die "VSCodium installation directory not found: $install_dir"
-	cli_executable="$install_dir/bin/codium"
-	desktop_executable="$install_dir/codium"
-	[[ -x "$cli_executable" ]] || die "VSCodium CLI executable not found in: $install_dir"
-	[[ -x "$desktop_executable" ]] || die "VSCodium desktop executable not found in: $install_dir"
-	command_link_removed=false
-	desktop_entry_removed=false
-
-	if [[ -e "$bin_link" || -L "$bin_link" ]]; then
-		if is_managed_link "$bin_link" "$cli_executable"; then
-			rm -- "$bin_link"
-			command_link_removed=true
-		else
-			warn "leaving command link unchanged: $bin_link"
-		fi
-	fi
-
-	if [[ -e "$desktop_file" || -L "$desktop_file" ]]; then
-		if [[ -f "$desktop_file" ]] && is_managed_desktop_entry "$desktop_file" "$desktop_executable"; then
-			rm -- "$desktop_file"
-			desktop_entry_removed=true
-		else
-			warn "leaving desktop entry unchanged: $desktop_file"
-		fi
-	fi
-
-	rm -rf -- "$install_dir"
-	print_line "$STYLE_SUCCESS" 'VSCodium uninstalled'
-	print_line "$STYLE_CONTENT" "  VSCodium directory: $install_dir"
-	[[ "$command_link_removed" == true ]] && print_line "$STYLE_CONTENT" "  Command link: $bin_link"
-	[[ "$desktop_entry_removed" == true ]] && print_line "$STYLE_CONTENT" "  Desktop entry: $desktop_file"
-	return 0
+	local bin_link=$1 desktop_file=$2
+	if [[ $link_action == remove ]]; then rm -- "$bin_link"; fi
+	if [[ $desktop_action == remove ]]; then rm -- "$desktop_file"; fi
+	rm -rf -- "${install_dir:?}"
+	ui_ok 'VSCodium uninstalled'
 }
 
 install_vscodium() {
-	local bin_dir=$1
-	local bin_link=$2
-	local desktop_dir=$3
-	local desktop_file=$4
-	local staging_dir icon
-
-	[[ -f "$archive_path" ]] || die "archive not found: $archive_path"
-	assert_replaceable "$install_dir"
-	assert_replaceable "$bin_link"
-	assert_replaceable "$desktop_file"
-
+	local bin_dir=$1 bin_link=$2 desktop_dir=$3 desktop_file=$4 staging_dir icon
 	mkdir -p -- "$(dirname -- "$install_dir")"
 	tmp_dir=$(mktemp -d "$(dirname -- "$install_dir")/.vscodium-install.XXXXXXXX")
 	trap cleanup EXIT
 	staging_dir="$tmp_dir/app"
 	mkdir -- "$staging_dir"
 	tar -xzf "$archive_path" -C "$staging_dir"
-	[[ -x "$staging_dir/codium" ]] || die 'the archive does not contain the VSCodium desktop executable'
-	[[ -x "$staging_dir/bin/codium" ]] || die 'the archive does not contain the VSCodium CLI executable'
-
-	if [[ -e "$install_dir" || -L "$install_dir" ]]; then
-		rm -rf -- "$install_dir"
-	fi
-	mv -- "$staging_dir" "$install_dir"
-
+	[[ -x "$staging_dir/codium" ]] || die 'The archive does not contain the VSCodium desktop executable'
+	[[ -x "$staging_dir/bin/codium" ]] || die 'The archive does not contain the VSCodium CLI executable'
+	[[ ! -e $staging_dir/.vscodium-install && ! -L $staging_dir/.vscodium-install ]] || die 'Unexpected installation record in archive.'
+	printf '%s\n' 'vscodium-v1' >"$staging_dir/.vscodium-install"
 	mkdir -p -- "$bin_dir" "$desktop_dir"
-	ln -sfnT -- "$install_dir/bin/codium" "$bin_link"
+	if [[ $program_action == replace ]]; then
+		mv -T -- "$install_dir" "$tmp_dir/old"
+	fi
+	mv -T -- "$staging_dir" "$install_dir"
+	new_app=true
+	if [[ $link_action == create ]]; then
+		ln -sT -- "$install_dir/bin/codium" "$bin_link"
+		new_cmd=true
+	fi
 	icon="$install_dir/resources/app/resources/linux/code.png"
 	[[ -f "$icon" ]] || icon='vscodium'
-	write_desktop_entry "$desktop_file" "$install_dir/codium" "$icon"
-
-	print_line "$STYLE_SUCCESS" 'VSCodium installation complete'
-	print_line "$STYLE_SUB_TITLE" 'Installed locations'
-	print_line "$STYLE_CONTENT" "  VSCodium directory: $install_dir"
-	print_line "$STYLE_CONTENT" "  Command link: $bin_link"
-	print_line "$STYLE_CONTENT" "  Desktop entry: $desktop_file"
+	if [[ $desktop_action != keep ]]; then
+		write_desktop_entry "$tmp_dir/desktop" "$install_dir/codium" "$icon"
+		mv -T -- "$tmp_dir/desktop" "$desktop_file"
+	fi
+	committed=true
+	ui_ok 'VSCodium installed'
+	ui_row Run "$bin_link --version"
 }
 
 main() {
-	local bin_dir bin_link desktop_dir desktop_file
+	local bin_dir bin_link desktop_dir desktop_file program_action link_action desktop_action
 
 	parse_arguments "$@"
 	resolve_paths
@@ -269,7 +403,9 @@ main() {
 	require_command ln
 	require_command rm
 	require_command readlink
+	require_command realpath
 	require_command grep
+	require_command cmp
 	require_command cat
 	require_command dirname
 
@@ -278,6 +414,7 @@ main() {
 	desktop_dir="$HOME/.local/share/applications"
 	desktop_file="$desktop_dir/com.vscodium.codium.desktop"
 
+	review_vscodium "$bin_link" "$desktop_file"
 	if [[ "$uninstall" == true ]]; then
 		uninstall_vscodium "$bin_link" "$desktop_file"
 	else
@@ -849,10 +986,11 @@ main "$@"
 main() {
 	local action=${1:-}
 	local direction target
+	ui_init
 	[[ $# -eq 0 ]] || shift
 	case "$action" in
 	install) install_application "$@" ;;
-	remove) install_application --uninstall "$@" ;;
+	remove | --uninstall) install_application --uninstall "$@" ;;
 	local | repo)
 		direction=$action
 		if [[ ${1:-} == --help || ${1:-} == -h ]]; then

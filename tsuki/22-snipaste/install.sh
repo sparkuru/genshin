@@ -1,0 +1,1 @@
+install-snipaste.sh

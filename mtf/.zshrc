@@ -1618,19 +1618,6 @@ if [[ -d "$HOME/$leader_path_name/repo/04-flyMe2theStar/03-genshin" ]]; then
     alias genshin="cd $genshin"
 fi
 
-_update_trellis_task_alias() {
-    if [[ -d .trellis ]]; then
-        alias task='python3 .trellis/scripts/task.py'
-    elif [[ "${aliases[task]-}" == 'python3 .trellis/scripts/task.py' ]]; then
-        unalias task
-    fi
-    return 0
-}
-
-add-zsh-hook chpwd _update_trellis_task_alias
-_update_trellis_task_alias
-
-
 ## alias_anchor
 
 alias sudo="sudo "

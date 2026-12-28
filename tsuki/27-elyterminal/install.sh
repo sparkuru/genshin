@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly SCRIPT_NAME=${0##*/}
 readonly RELEASE_API='https://api.github.com/repos/ELY-Open-Source/ELYTerminal/releases/latest'
-readonly STYLE_RESET=$'\033[0m'
-readonly STYLE_TITLE=$'\033[1;36m'
-readonly STYLE_SUCCESS=$'\033[0;32m'
-readonly STYLE_WARNING=$'\033[1;33m'
-readonly STYLE_ERROR=$'\033[1;31m'
 
 install_dir=''
 force=false
@@ -21,41 +15,169 @@ rollback_count=0
 rollback_targets=('')
 rollback_backups=('')
 
-color_text() {
-	local style=$1
-	local message=$2
-	if [[ -n "${NO_COLOR:-}" || ! -t 1 ]]; then
-		printf '%s' "$message"
+# Standalone installer UI. See spec/installer/DESIGN.md.
+ui_init() {
+	ui_accent='' ui_strong='' ui_muted='' ui_green='' ui_yellow='' ui_red='' ui_reset=''
+	ui_menu=false ui_compact=false
+	local rows cols
+	if [[ -t 1 ]] && read -r rows cols < <(stty size 2>/dev/null); then
+		if ((cols > 0 && cols < 56)); then ui_compact=true; fi
+		if ((cols >= 32 && rows >= 6)); then ui_menu=true; fi
+	fi
+	if [[ ! -t 0 || ! -t 1 || ${TERM:-dumb} == dumb || ${NO_COLOR+x} ]]; then
+		ui_menu=false
+		return 0
+	fi
+	ui_accent=$'\e[36m' ui_strong=$'\e[1m' ui_muted=$'\e[2m' ui_reset=$'\e[0m'
+	ui_green=$'\e[32m' ui_yellow=$'\e[33m' ui_red=$'\e[31m'
+}
+ui_title() { printf '\n%s%s%s %s·%s %s%s%s\n' "$ui_accent" "$1" "$ui_reset" "$ui_muted" "$ui_reset" "$ui_strong" "$2" "$ui_reset"; }
+ui_heading() { printf '\n%s%s%s\n' "$ui_strong" "$1" "$ui_reset"; }
+ui_row() {
+	local value=$2
+	case $value in "$HOME"/*) value=\~"/${value#"$HOME"/}" ;; esac
+	if "$ui_compact"; then
+		printf '  %s%s%s\n    %s\n' "${3-$ui_accent}" "$1" "$ui_reset" "$value"
 	else
-		printf '%s%s%s' "$style" "$message" "$STYLE_RESET"
+		printf '  %s%-17s%s  %s\n' "${3-$ui_accent}" "$1" "$ui_reset" "$value"
 	fi
 }
+ui_change() {
+	local tone=$ui_accent
+	case $1 in
+	replace | remove) tone=$ui_yellow ;;
+	keep) tone=$ui_muted ;;
+	esac
+	ui_row "$1 $2" "$3" "$tone"
+}
+ui_ok() { printf '%s✓%s %s\n' "$ui_green" "$ui_reset" "$*"; }
+ui_diag() {
+	local color=$1 end=$ui_reset
+	if [[ ! -t 2 ]]; then color='' end=''; fi
+	printf '%s%s%s %s\n' "$color" "$2" "$end" "$3" >&2
+}
+ui_warn() { ui_diag "$ui_yellow" '!' "$*"; }
+ui_error() { ui_diag "$ui_red" '✗' "$*"; }
+ui_cancel() {
+	ui_diag "$ui_muted" '○' 'Cancelled'
+	exit 1
+}
+ui_ask() {
+	printf '%s%s%s %s%s%s ' "$ui_strong" "$1" "$ui_reset" "$ui_accent" "$2" "$ui_reset"
+	IFS= read -r ui_answer || {
+		ui_error 'Input required. Use --yes for unattended operation.'
+		exit 1
+	}
+	if [[ ! -t 0 ]]; then printf '\n'; fi
+}
+ui_confirm() {
+	printf '\n'
+	if [[ $1 != true ]]; then
+		ui_ask 'Confirm changes?' '[y/N]'
+		case $ui_answer in y | Y | [Yy][Ee][Ss]) ;; *) ui_cancel ;; esac
+	fi
+}
+ui_location() {
+	local slug=$1 exact=$2 parent=$3 fallback=$4 yes_mode=$5 removing=$6
+	local choice=1 key seq dir
+	if [[ -n $exact && -n $parent ]]; then
+		ui_error 'Choose either --path or --dir.'
+		exit 2
+	fi
+	if [[ -z $exact && -z $parent ]]; then
+		if [[ $yes_mode != true && $removing != true && -t 0 && -t 1 ]]; then
+			printf '  Install into <directory>/%s\n' "$slug"
+			ui_ask '  Parent directory' "[Enter for $fallback]"
+			parent=$ui_answer
+		fi
+		if [[ ! $parent ]]; then exact=$fallback; fi
+	fi
+	dir=${exact:-$parent}
+	if [[ ! $dir || $dir =~ [[:cntrl:]] ]]; then
+		ui_error 'Invalid directory.'
+		exit 2
+	fi
+	case $dir in '~') dir=$HOME ;; \~/*) dir=$HOME/${dir:2} ;; /*) ;; *) dir=$PWD/$dir ;; esac
+	while [[ $dir != / && ($dir == */ || $dir == */.) ]]; do
+		dir=${dir%/.}
+		dir=${dir%/}
+	done
+	ui_root=${dir:-/}
+	if [[ ! $exact ]]; then
+		ui_root=${dir%/}/$slug
+		if [[ ${dir##*/} == "$slug" && $yes_mode != true && $removing != true ]]; then
+			ui_heading 'Install location'
+			printf '  The directory already ends in %s. Choose the final location.\n\n' "$slug"
+			printf '  %s1.%s %s %s(default)%s\n  %s2.%s %s\n' "$ui_accent" "$ui_reset" "$dir" "$ui_muted" "$ui_reset" "$ui_accent" "$ui_reset" "$ui_root"
+			if "$ui_menu"; then
+				printf '\n  %s↑↓ move   Enter accept   Esc cancel%s\n' "$ui_muted" "$ui_reset"
+				while :; do
+					if [[ $choice == 1 ]]; then
+						printf '\r  %s❯ 1 Direct%s   2 Nested ' "$ui_accent" "$ui_reset"
+					else
+						printf '\r    1 Direct %s❯ 2 Nested%s' "$ui_accent" "$ui_reset"
+					fi
+					IFS= read -rsn1 key || {
+						printf '\n'
+						ui_cancel
+					}
+					case $key in
+					'') break ;;
+					1 | 2) choice=$key ;;
+					$'\e')
+						IFS= read -rsn2 -t 1 seq || {
+							printf '\n'
+							ui_cancel
+						}
+						case $seq in '[A' | '[B' | OA | OB) choice=$((3 - choice)) ;; *) ui_cancel ;; esac
+						;;
+					*) ui_cancel ;;
+					esac
+				done
+				printf '\n'
+			else
+				ui_ask '  Choice' '[1/2, default 1]'
+				case $ui_answer in '' | 1) ;; 2) choice=2 ;; *)
+					ui_error 'Choose 1 or 2.'
+					exit 2
+					;;
+				esac
+			fi
+			if [[ $choice == 1 ]]; then ui_root=$dir; fi
+		fi
+	fi
+	if [[ $ui_root == / || $ui_root == "$HOME" ]]; then
+		ui_error 'Unsafe installation directory.'
+		exit 1
+	fi
+}
+# End standalone installer UI.
 
+parent_dir=''
+assume_yes=false
 usage() {
-	printf '%s\n' "$(color_text "$STYLE_TITLE" 'Install ELYTerminal:')"
-	printf '  %s --path <directory> [--force]\n' "$SCRIPT_NAME"
-	printf '  %s --uninstall --path <directory>\n\n' "$SCRIPT_NAME"
-	printf '  --path <directory>  Directory for the application (required).\n'
-	printf '  --force             Replace existing installation paths and command link.\n'
-	printf '  --uninstall         Remove the installation, preserving settings and other files.\n'
-	printf '  --help              Show this help.\n\n'
-	printf 'Installs Linux x86_64 or macOS Apple Silicon releases without sudo.\n'
-	printf 'Requires curl and Python 3; Linux also needs the desktop runtime libraries.\n'
-	printf 'ELYTERMINAL_BIN_DIR overrides ~/.local/bin for the command link.\n'
-}
-
-info() {
-	printf '%s\n' "$(color_text "$STYLE_SUCCESS" "$*")"
-}
-
-warn() {
-	printf '%s\n' "$(color_text "$STYLE_WARNING" "Warning: $*")" >&2
+	ui_title ELYTerminal installer
+	ui_heading Usage
+	printf '  %s [--dir DIR | --path PATH] [--yes] [--force | --uninstall]\n' "${0##*/}"
+	ui_heading Location
+	ui_row '--dir DIR' 'Append elyterminal to the parent directory'
+	ui_row '--path PATH' 'Use the exact installation directory'
+	ui_heading Actions
+	ui_row '--yes' 'Skip prompts, always append elyterminal to --dir'
+	ui_row '--force' 'Replace a managed installation'
+	ui_row '--uninstall' 'Remove the program and keep user data'
+	ui_row '-h, --help' 'Show this help'
+	ui_heading Requirements
+	printf '  Linux x86_64 or macOS Apple Silicon, curl and Python 3.\n  ELYTERMINAL_BIN_DIR overrides ~/.local/bin.\n'
 }
 
 die() {
-	printf '%s\n' "$(color_text "$STYLE_ERROR" "Error: $*")" >&2
+	ui_error "$*"
 	exit 1
 }
+
+info() { ui_ok "$*"; }
+warn() { ui_warn "$*"; }
 
 require_command() {
 	command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
@@ -64,11 +186,17 @@ require_command() {
 parse_arguments() {
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
-		--path)
-			[[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die '--path requires a directory'
-			[[ -z "$install_dir" ]] || die '--path may only be specified once'
-			install_dir=$2
+		--dir | --path)
+			[[ -n ${2:-} && $2 != --* && -z $parent_dir && -z $install_dir ]] || {
+				ui_error "Specify one location with a value."
+				exit 2
+			}
+			if [[ $1 == --dir ]]; then parent_dir=$2; else install_dir=$2; fi
 			shift 2
+			;;
+		--yes)
+			assume_yes=true
+			shift
 			;;
 		--force)
 			force=true
@@ -82,10 +210,13 @@ parse_arguments() {
 			usage
 			exit 0
 			;;
-		*) die "unknown argument: $1" ;;
+		*)
+			ui_error "Unknown option: $1"
+			exit 2
+			;;
 		esac
 	done
-	[[ -n "$install_dir" ]] || die 'an installation directory is required; pass --path <directory>'
+
 	[[ "$uninstall" == false || "$force" == false ]] || die '--force cannot be used with --uninstall'
 }
 
@@ -169,6 +300,27 @@ rollback_changes() {
 	warn "retained installation recovery files in $stage_dir"
 }
 
+review_changes() {
+	local verb=create link_action=create
+	if [[ -e $1 ]]; then verb=replace; fi
+	if [[ -L $2 ]]; then link_action=keep; fi
+	if "$uninstall"; then
+		verb=remove
+		link_action=keep
+		if [[ -L $2 && $(readlink "$2") == "$3" ]]; then link_action=remove; fi
+	fi
+	ui_heading Changes
+	ui_row Directory "$install_dir"
+	ui_change "$verb" program "$1"
+	if [[ $2 != "$3" ]]; then ui_change "$link_action" link "$2"; fi
+	if [[ -n $4 ]]; then
+		ui_change "$verb" desktop "$4"
+		ui_change "$verb" icon "$5"
+	fi
+	ui_change keep data 'Settings and user files'
+	ui_confirm "$assume_yes"
+}
+
 assert_replaceable() {
 	local path=$1
 	if [[ -e "$path" || -L "$path" ]]; then
@@ -180,7 +332,7 @@ assert_replaceable() {
 release_metadata() {
 	local asset_name=$1
 	local metadata_path=$2
-	curl --fail --location --retry 3 --output "$tmp_dir/release.json" "$RELEASE_API"
+	curl --silent --show-error --fail --location --retry 3 --output "$tmp_dir/release.json" "$RELEASE_API"
 	python3 - "$tmp_dir/release.json" "$asset_name" >"$metadata_path" <<'PY'
 import json
 import re
@@ -364,6 +516,23 @@ install_application() {
 		assert_replaceable "$bin_link"
 	fi
 
+	if [[ -L $target || -L $archived_release || -L $desktop_path || -L $icon_path ]]; then die 'Unexpected symlink in installation'; fi
+	if [[ -e $marker || -L $marker ]]; then
+		[[ -f $marker && ! -L $marker ]] || die "Invalid marker: $marker"
+		local hashes desktop_hash icon_hash
+		hashes=$(read_marker "$marker" "$desktop_path" "$icon_path") || die 'Invalid installation record'
+		IFS=$'\t' read -r desktop_hash icon_hash <<<"$hashes"
+		if [[ $platform == linux ]]; then
+			if [[ -e $desktop_path ]]; then verify_download "$desktop_path" "$desktop_hash" || die 'Modified desktop entry'; fi
+			if [[ -e $icon_path ]]; then verify_download "$icon_path" "$icon_hash" || die 'Modified icon'; fi
+		fi
+	elif [[ -e $target || -e $archived_release || -e $desktop_path || -e $icon_path ]]; then
+		die 'Unmanaged installation. Choose an unused directory and desktop entries.'
+	fi
+	if [[ $bin_link != "$executable" && (-e $bin_link || -L $bin_link) ]]; then
+		[[ -L $bin_link && $(readlink "$bin_link") == "$executable" ]] || die "Unmanaged command: $bin_link"
+	fi
+	review_changes "$target" "$bin_link" "$executable" "$desktop_path" "$icon_path"
 	mkdir -p -- "$install_dir" "$bin_dir"
 	tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/elyterminal-install.XXXXXXXX")
 	trap cleanup EXIT
@@ -372,7 +541,7 @@ install_application() {
 	release_metadata "$asset_name" "$metadata" || die 'could not read release metadata'
 	IFS=$'\t' read -r release_tag asset_url digest <"$metadata"
 	archive="$tmp_dir/$asset_name"
-	curl --fail --location --retry 3 --output "$archive" "$asset_url"
+	curl --silent --show-error --fail --location --retry 3 --output "$archive" "$asset_url"
 	verify_download "$archive" "$digest" || die 'release verification failed'
 
 	if [[ "$platform" == linux ]]; then
@@ -401,12 +570,11 @@ install_application() {
 	fi
 	committed=true
 	info "ELYTerminal $release_tag installed"
-	printf '  Application: %s\n' "$target"
-	printf '  Command:     %s\n' "$bin_link"
+	ui_row Application "$target"
+	ui_row Command "$bin_link"
 	if [[ "$platform" == linux ]]; then
-		printf '  Release:     %s\n' "$archived_release"
-		printf '  Menu entry:  %s\n' "$desktop_path"
-		printf 'Linux runtime libraries and a graphical desktop are required.\n'
+		ui_row Release "$archived_release"
+		ui_row Menu "$desktop_path"
 	fi
 	case ":${PATH:-}:" in
 	*":$bin_dir:"*) ;;
@@ -429,6 +597,7 @@ uninstall_application() {
 		[[ -f "$target" && ! -L "$target" ]] || die "application binary not found: $target"
 	fi
 
+	review_changes "$target" "$bin_link" "$executable" "$desktop_path" "$icon_path"
 	if [[ "$bin_link" != "$executable" && (-e "$bin_link" || -L "$bin_link") ]]; then
 		if [[ -L "$bin_link" && "$(readlink -- "$bin_link")" == "$executable" ]]; then
 			rm -- "$bin_link"
@@ -451,8 +620,21 @@ uninstall_application() {
 }
 
 main() {
+	ui_init
 	local command bin_dir bin_link target marker data_dir desktop_path='' icon_path=''
 	parse_arguments "$@"
+	local operation=install
+	if "$uninstall"; then operation=uninstall; fi
+	ui_title ELYTerminal "$operation"
+	local linked
+	linked=$(readlink "${ELYTERMINAL_BIN_DIR:-$HOME/.local/bin}/elyterminal" || :)
+	if [[ -z $install_dir && -z $parent_dir && $linked == /*/elyterminal ]]; then
+		linked=${linked%/elyterminal}
+		linked=${linked%/ELYTerminal.app/Contents/MacOS}
+		if [[ -f $linked/.elyterminal-installed ]]; then install_dir=$linked; fi
+	fi
+	ui_location elyterminal "$install_dir" "$parent_dir" "$HOME/cargo/bin/elyterminal" "$assume_yes" "$uninstall"
+	install_dir=$ui_root
 	for command in uname python3 mkdir rm mv readlink; do
 		require_command "$command"
 	done

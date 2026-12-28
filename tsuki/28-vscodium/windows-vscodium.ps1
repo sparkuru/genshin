@@ -35,11 +35,83 @@ param(
     [string]$UserDir,
     [switch]$Export,
     [switch]$Link,
-    [switch]$Check
+    [switch]$Check,
+    [string]$Dir,
+    [switch]$Yes
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# Keep the UI local so the installer remains a standalone Windows PowerShell 5.1 script.
+$installConsole = $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected -and
+    -not [Console]::IsOutputRedirected -and -not ([Environment]::GetCommandLineArgs() -match '^-NonI(nteractive)?$')
+$installColor = $installConsole -and $env:TERM -ne 'dumb' -and -not (Test-Path Env:NO_COLOR)
+$nativeConfirm = $PSBoundParameters.ContainsKey('Confirm')
+
+function Write-InstallLine {
+    param([string]$Label, [string]$Value, [string]$Tone = 'Cyan')
+    $style = @{}
+    if ($installColor) { $style.ForegroundColor = $Tone }
+    if (-not $Value) { Write-Host $Label @style; return }
+    if ($installConsole -and [Console]::WindowWidth -lt 56) {
+        Write-Host "  $Label" @style
+        Write-Host "    $Value"
+    } else {
+        Write-Host ('  {0,-17}  ' -f $Label) @style -NoNewline
+        Write-Host $Value
+    }
+}
+
+function Resolve-InstallDirectory {
+    param([string]$Parent, [string]$Name, [string]$Marker)
+    if ([string]::IsNullOrWhiteSpace($Parent) -or $Parent -match '[\x00-\x1f]') { throw 'Invalid -Dir.' }
+    $base = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Parent)
+    $nested = Join-Path $base $Name
+    $direct = $base.TrimEnd('\', '/')
+    if ($Yes -or $WhatIfPreference -or [IO.Path]::GetFileName($direct) -ine $Name) { return $nested }
+    if ($Marker) {
+        if (Test-Path -LiteralPath (Join-Path $nested $Marker) -PathType Leaf) { return $nested }
+        if (Test-Path -LiteralPath (Join-Path $direct $Marker) -PathType Leaf) { return $direct }
+    }
+    Write-Host 'Install location'
+    Write-InstallLine '1. Direct' "$direct (default)"
+    Write-InstallLine '2. Nested' $nested
+    if ($installColor -and [Console]::WindowWidth -ge 32) {
+        Write-InstallLine 'Up/Down move   Enter accept   Esc cancel' '' DarkGray
+        $choice = 1
+        while ($true) {
+            Write-Host "`r  > $choice " -ForegroundColor Cyan -NoNewline
+            $key = [Console]::ReadKey($true).Key
+            if ($key -eq 'Enter') { Write-Host; break }
+            if ($key -eq 'Escape') { Write-Host; throw 'Cancelled' }
+            if ($key -in 'UpArrow', 'DownArrow') { $choice = 3 - $choice }
+            elseif ($key -in 'D1', 'NumPad1') { $choice = 1 }
+            elseif ($key -in 'D2', 'NumPad2') { $choice = 2 }
+            else { Write-Host; throw 'Choose 1 or 2.' }
+        }
+    } else {
+        $choice = Read-Host 'Choice [1/2, default 1]'
+        if ($null -eq $choice) { throw 'Confirmation required. Use -Yes for unattended installation.' }
+        if ($choice -eq '') { $choice = '1' }
+    }
+    if ($choice -eq '1') { return $direct }
+    if ($choice -eq '2') { return $nested }
+    throw 'Choose 1 or 2.'
+}
+
+function Show-InstallChanges {
+    param([string]$Name, [string]$Verb, [string]$Location, [string]$Note)
+    Write-InstallLine $Name
+    Write-Host 'Changes'
+    $tone = if ($Verb -eq 'create') { 'Cyan' } else { 'Yellow' }
+    Write-InstallLine "$Verb program" $Location $tone
+    Write-InstallLine 'Details' $Note DarkGray
+    # Preserve unattended legacy calls and explicit PowerShell confirmation preferences.
+    if ($Yes -or $WhatIfPreference -or $nativeConfirm -or (-not $installConsole -and -not $Dir)) { return }
+    if ((Read-Host 'Confirm changes? [y/N]') -notin 'y', 'yes') { throw 'Cancelled' }
+}
+
 
 function Find-Codium {
     param([string]$RequestedPath)
@@ -648,6 +720,10 @@ function Install-Application {
         }
     }
     finally { $zip.Dispose() }
+    if (-not $AlreadyApproved) {
+        $verb = if ($exists) { 'replace' } else { 'create' }
+        Show-InstallChanges 'VSCodium' $verb $installPath "ZIP $archivePath. Keep portable data and back up any previous installation."
+    }
     if (-not $AlreadyApproved -and -not $PSCmdlet.ShouldProcess($installPath, 'Install VSCodium ZIP and preserve portable data')) { return }
     if ($exists) { Assert-ApplicationStopped -InstallPath $installPath }
     $staging = Join-Path $StagingRoot ('vscodium-install-' + [guid]::NewGuid().ToString('N'))
@@ -693,8 +769,8 @@ function Install-Application {
         }
         $newInstallation = $true
         if ($backup) { Write-Host "Previous installation retained: $backup" }
-        Write-Host "VSCodium installed: $installPath"
-        Write-Host "CLI: $(Join-Path $installPath 'bin\codium.cmd')"
+        Write-InstallLine 'Installed' $installPath Green
+        Write-InstallLine 'CLI' (Join-Path $installPath 'bin\codium.cmd')
     }
     catch {
         $failure = $_
@@ -757,7 +833,7 @@ function Upgrade-Application {
     if (-not $expectedHash -and $checksums.Count -ne 1) { throw "Release lacks a SHA-256 checksum: $assetName" }
     if (-not $env:TEMP) { throw 'TEMP is not set.' }
     $tempRoot = [System.IO.Path]::GetFullPath($env:TEMP).TrimEnd('\', '/')
-    Write-Host "VSCodium upgrade: $installedVersion -> $version ($arch)"
+    Show-InstallChanges 'VSCodium' 'replace' $installPath "$installedVersion -> $version ($arch). Keep portable data and a backup."
     if (-not $PSCmdlet.ShouldProcess($installPath, 'Download the latest stable ZIP into TEMP and replace VSCodium with a backup')) { return }
     Assert-ApplicationStopped -InstallPath $installPath
     $downloadDir = Join-Path $tempRoot ('vscodium-upgrade-' + [guid]::NewGuid().ToString('N'))
@@ -792,7 +868,7 @@ function Upgrade-Application {
         $stage = "installing $Archive into $installPath"
         Install-Application -ExpectedVersion $version -ExpectedArchitecture $arch -StagingRoot $downloadDir -AlreadyApproved
         $upgradeCompleted = $true
-        Write-Host "VSCodium upgraded to $version"
+        Write-InstallLine 'Upgraded' $version Green
     }
     catch {
         $failure = $_
@@ -821,20 +897,23 @@ function Upgrade-Application {
 
 function Remove-Application {
     $installPath = Assert-ApplicationPath -InstallPath $Path -MustExist
+    Show-InstallChanges 'VSCodium' 'remove' $installPath 'Move the entire installation to a restorable backup.'
     if ($PSCmdlet.ShouldProcess($installPath, 'Remove VSCodium from this path by moving it to a backup')) {
         Assert-ApplicationStopped -InstallPath $installPath
         $backup = $installPath + '.removed-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fffffff')
         Move-Item -LiteralPath $installPath -Destination $backup
-        Write-Host "VSCodium removed from $installPath; restorable backup: $backup"
+        Write-InstallLine 'Removed' $installPath Green
+        Write-InstallLine 'Backup' $backup
     }
 }
 
 function Show-Usage {
     Write-Output @(
         'Usage: .\windows-vscodium.ps1 COMMAND [SUBCOMMAND] [TARGET] [OPTIONS]',
-        '  install -Archive FILE [-Path DIR] [-Force]',
-        '  upgrade [-Path DIR]',
-        '  remove [-Path DIR]',
+        '  install -Archive FILE [-Path PATH | -Dir DIR] [-Force] [-Yes]',
+        '  -Dir appends VSCodium. -Path is exact. -Yes skips installer prompts.',
+        '  upgrade [-Path PATH | -Dir DIR] [-Yes]',
+        '  remove [-Path PATH | -Dir DIR] [-Yes]',
         '  local sync [settings|keybindings|extensions]   Repository -> local (default: all)',
         '  repo sync [settings|keybindings|extensions]    Local -> repository (default: all)',
         '  Settings are copied by default; add -Link to local sync to create symbolic links.',
@@ -846,6 +925,11 @@ function Show-Usage {
 }
 
 try {
+    if ($Action -notin @('install', 'upgrade', 'remove') -and ($PSBoundParameters.ContainsKey('Dir') -or $Yes)) { throw '-Dir and -Yes apply only to install, upgrade or remove.' }
+    if ($PSBoundParameters.ContainsKey('Dir')) {
+        if ($PSBoundParameters.ContainsKey('Path')) { throw 'Use either -Dir or -Path.' }
+        $Path = Resolve-InstallDirectory $Dir 'VSCodium' 'VSCodium.exe'
+    }
     if ($Target -and $Action -notin @('local', 'repo', 'sync', 'update')) { throw 'A target is only valid for synchronization or update.' }
     if ($SyncTarget -and $Action -notin @('local', 'repo')) { throw 'A third positional argument is only valid for local sync or repo sync.' }
     if ($Action -in @('local', 'repo') -and $Target -ne 'sync') { throw "Expected '$Action sync'." }
