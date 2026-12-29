@@ -311,7 +311,21 @@ function nsp { netstat.exe -ano }
 function pve { ssh pve-wkyuu }
 function magnet { echo magnet:?xt=urn:btih:$args }
 
-Set-Alias rsync "$bin_base_path/cwrsync/bin/rsync.exe"
+function rsync {
+    # cwRsync expects Cygwin paths after the server argument separator.
+    if ($args[0] -eq '--server') {
+        $sep = [array]::IndexOf($args, '.')
+        if ($sep -gt 0) {
+            for ($i = $sep + 1; $i -lt $args.Count; $i++) {
+                if ($args[$i] -match '^(?:/?([a-z]):|/([a-z]))(/.*)$') {
+                    $drive = ($Matches[1] ?? $Matches[2]).ToLowerInvariant()
+                    $args[$i] = "/cygdrive/$drive$($Matches[3])"
+                }
+            }
+        }
+    }
+    & "$bin_base_path/cwrsync/bin/rsync.exe" @args
+}
 function rcp {
     $savedPath, $savedShell = $env:Path, $env:SHELL
     try {
