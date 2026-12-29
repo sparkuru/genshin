@@ -310,6 +310,8 @@ function ipa { Get-NetIPAddress | Select-Object InterfaceAlias, IPAddress, Prefi
 function nsp { netstat.exe -ano }
 function pve { ssh pve-wkyuu }
 function magnet { echo magnet:?xt=urn:btih:$args }
+
+Set-Alias rsync "$bin_base_path/cwrsync/bin/rsync.exe"
 function rcp {
     $savedPath, $savedShell = $env:Path, $env:SHELL
     try {
