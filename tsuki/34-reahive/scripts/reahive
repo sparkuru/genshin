@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Submit an analysis to a named ReaHive HTTP node."""
+
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+sys.dont_write_bytecode = True
+from protocol import MAX_RESULT, validate  # noqa: E402
+
+CONFIG = Path(os.getenv("REAHIVE_CONFIG", "~/.config/reahive/nodes.json")).expanduser()
+LOCAL = "http://127.0.0.1:7891"
+
+
+def connect(url):
+    dest = urlsplit(url)
+    if (
+        dest.scheme not in ("http", "https")
+        or not dest.hostname
+        or dest.username is not None
+        or dest.path not in ("", "/")
+        or dest.query
+        or dest.fragment
+    ):
+        raise ValueError("expected http(s)://host:port in nodes.json")
+    cls = (
+        http.client.HTTPSConnection
+        if dest.scheme == "https"
+        else http.client.HTTPConnection
+    )
+    return cls(dest.hostname, dest.port, timeout=15)
+
+
+def call(url, args):
+    conn = connect(url)
+    f = None
+    try:
+        if args in (["health"], ["capabilities"]):
+            conn.request("GET", "/health" if args == ["health"] else "/v1/capabilities")
+        else:
+            name = ""
+            size = 0
+            if len(args) > 1 and args[1].startswith("@"):
+                path = Path(args[1][1:]).expanduser()
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    raise ValueError("expected a regular file, no symlinks")
+                f = os.fdopen(
+                    os.open(
+                        path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK
+                    ),
+                    "rb",
+                )
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError("input changed")
+                size = st.st_size
+                name = path.name
+                args[1] = "@"
+            validate(args, name, size)
+            meta = json.dumps(dict(args=args, name=name)).encode() + b"\n"
+            if len(meta) > 8192:
+                raise ValueError("arguments too long")
+            conn.putrequest("POST", "/v1/run")
+            conn.putheader("Content-Length", str(len(meta) + size))
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("X-ReaHive", "1")
+            conn.endheaders()
+            conn.sock.settimeout(640)
+            conn.send(meta)
+            while size:
+                block = f.read(min(size, 1024 * 1024))
+                if not block:
+                    raise ValueError("file changed during upload")
+                conn.send(block)
+                size -= len(block)
+        response = conn.getresponse()
+        data = response.read(MAX_RESULT + 1)
+        if len(data) > MAX_RESULT or int(
+            response.getheader("Content-Length", "-1")
+        ) != len(data):
+            raise ValueError("invalid or truncated response")
+        if response.status != 200:
+            raise ValueError(f"HTTP {response.status}: {data[:300]!r}")
+        return int(response.getheader("X-ReaHive-Exit", "0")), data
+    finally:
+        if f:
+            f.close()
+        conn.close()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--version", action="store_true", help="show node REA version")
+    p.add_argument("--node", help="configured node name")
+    p.add_argument("--out", type=Path, help="create a new local result file")
+    p.add_argument(
+        "command",
+        nargs=argparse.REMAINDER,
+        help="nodes | health | capabilities | guide | inspect-artifact @file | decompile @file symbol | deploy | serve",
+    )
+    a = p.parse_args()
+    if not a.command and not a.version:
+        p.print_help()
+        return 0
+    if a.command[:1] in (["deploy"], ["serve"]):
+        if a.node or a.out or a.version:
+            p.error("deploy and serve are local administration commands")
+        if a.command[0] == "deploy":
+            from node import deploy
+
+            deploy(a.command[1:])
+        else:
+            from server import serve
+
+            serve(a.command[1:])
+        return 0
+    cfg = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    nodes = {"local": LOCAL, **cfg.get("nodes", {})}
+    node = a.node or os.getenv("REAHIVE_NODE") or cfg.get("default", "local")
+    if a.command == ["nodes"]:
+        for key, url in nodes.items():
+            print("*" if node == key else " ", key, url)
+        return 0
+    if node not in nodes:
+        raise ValueError(f"unknown node {node!r}, check {CONFIG}")
+    if a.out and os.path.lexists(a.out):
+        raise ValueError(f"output exists: {a.out}")
+    args = ["--version"] if a.version else a.command
+    try:
+        status, data = call(nodes[node], args)
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        raise ValueError(f"{node}: {e}") from e
+    if status or not a.out:
+        stream = sys.stderr.buffer if status else sys.stdout.buffer
+        stream.write(data)
+        if data and not data.endswith(b"\n"):
+            stream.write(b"\n")
+        return status
+    with tempfile.NamedTemporaryFile(dir=a.out.parent) as tmp:
+        tmp.write(data)
+        tmp.flush()
+        os.link(tmp.name, a.out)
+    print(a.out.absolute())
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as exc:
+        sys.exit(exc.returncode)
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        sys.exit(f"reahive: {exc}")

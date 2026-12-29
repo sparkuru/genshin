@@ -1,0 +1,8 @@
+!/SKILL.md
+__pycache__/
+.ruff_cache/
+
+# Separate upstream checkout, created by install.py
+/rea/
+
+/dist/

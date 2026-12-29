@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Read local Codex usage and estimate equivalent current API base costs.
 
-Python 3.10+, standard library only. Databases and rollouts are read-only.
+Python 3.10+, compressed rollouts need compression.zstd or the zstd CLI. Source databases and rollouts are read-only.
 No prompts, credentials, or usage records are sent over the network.
 """
 
 import argparse
 import calendar
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
 import json
@@ -16,19 +18,21 @@ from pathlib import Path
 import re
 import sqlite3
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import textwrap
 import time
 import traceback
-from typing import Any, TextIO
+from typing import Any, BinaryIO, TextIO
 import urllib.request
 from zoneinfo import ZoneInfo
 
 
 DEFAULT_PERIOD = "7d"
-PERIOD_HELP = f"Use Nmin or Nh (positive integer N), {DEFAULT_PERIOD}, 1m (calendar month), or all"
+PERIOD_HELP = f"Use Nmin or Nh (positive integer N), {DEFAULT_PERIOD}, Nm (calendar months), or all"
+MONTH_PERIOD = re.compile(r"([1-9][0-9]*)m")
 ROLLING_PERIOD = re.compile(r"([1-9][0-9]*)(min|h)")
 
 
@@ -124,7 +128,7 @@ class ColoredArgumentParser(argparse.ArgumentParser):
 
 def _period(value: str) -> str:
     """Validate the CLI spelling without changing the period in the namespace."""
-    if value in (DEFAULT_PERIOD, "1m", "all"):
+    if value in (DEFAULT_PERIOD, "all") or MONTH_PERIOD.fullmatch(value):
         return value
     if not ROLLING_PERIOD.fullmatch(value):
         raise argparse.ArgumentTypeError(PERIOD_HELP)
@@ -142,7 +146,7 @@ def parser() -> argparse.ArgumentParser:
         epilog="""Examples:
   python codex_usage.py --period 30min
   python codex_usage.py --period 2h
-  python codex_usage.py --period 1m
+  python codex_usage.py --period 3m
   python codex_usage.py --period all
   python codex_usage.py --since 2026-09-01 --until 2026-09-09
   python codex_usage.py --since 2026-09-01T12:00 --timezone Asia/Singapore
@@ -155,11 +159,12 @@ def parser() -> argparse.ArgumentParser:
   python codex_usage.py --update --show-price
 
 Notes:
-  Rolling windows use elapsed time. 1m moves back one month, clamped at month end.
+  Rolling windows use elapsed time. Nm moves back N calendar months, clamped at month end.
   Date-only --until includes the whole date; datetime --until is exclusive.
   Input includes cached/cache-write tokens; output includes reasoning tokens.
   Costs exclude long-context, Fast mode, regional and tool surcharges.
   Unknown models are unpriced, never silently treated as free.
+  Parsed usage is cached in usage-cache.sqlite beside this script.
   Price cache is refreshed each online run; offline/fallback age is displayed.
   --update only refreshes official prices; no usage database is required.
   Update failures return a nonzero exit code and preserve the existing cache.
@@ -252,8 +257,11 @@ def preset_start(period: str, now: datetime) -> datetime | None:
     """Handle rolling durations and calendar month arithmetic."""
     if period == "all":
         return None
-    if period == "1m":
-        year, month = (now.year, now.month - 1) if now.month > 1 else (now.year - 1, 12)
+    if match := MONTH_PERIOD.fullmatch(period):
+        year, month_index = divmod(now.year * 12 + now.month - 1 - int(match[1]), 12)
+        if year < 1:
+            raise ValueError("Period starts before year 1")
+        month = month_index + 1
         return now.replace(
             year=year,
             month=month,
@@ -417,6 +425,38 @@ class RolloutReader:
         return event["timestamp"], model, usage
 
 
+@contextmanager
+def open_rollout(path: Path) -> Iterator[BinaryIO]:
+    """Stream a resolved rollout and reject incomplete compressed reads."""
+    if path.suffix != ".zst":
+        with path.open("rb") as stream:
+            yield stream
+        return
+
+    try:
+        from compression import zstd
+    except ImportError:
+        zstd = None
+    if zstd is not None:
+        try:
+            with zstd.open(path, "rb") as stream:
+                yield stream
+        except (zstd.ZstdError, EOFError) as error:
+            raise OSError(f"Invalid compressed rollout: {path}") from error
+        return
+
+    executable = shutil.which("zstd")
+    if not executable:
+        raise RuntimeError("Install zstd to read compressed Codex sessions.")
+    with subprocess.Popen(
+        [executable, "-qdc", "--", str(path)], stdout=subprocess.PIPE
+    ) as process:
+        assert process.stdout is not None
+        yield process.stdout
+        if process.wait():
+            raise OSError(f"Could not decompress {path}")
+
+
 def scan_rollout(
     path: Path, thread_id: str, issues: Counter
 ) -> list[tuple[str, str, dict[str, int]]]:
@@ -424,16 +464,13 @@ def scan_rollout(
     reader = RolloutReader(thread_id, issues)
     result = []
     events = []
-    with path.open("rb") as stream:
+    with open_rollout(path) as stream:
         for line in stream:
-            if not any(
-                marker in line
-                for marker in (
-                    b'"token_count"',
-                    b'"token_usage_record"',
-                    b'"turn_context"',
-                    b'"session_meta"',
-                )
+            if not (
+                b'"token_count"' in line
+                or b'"token_usage_record"' in line
+                or b'"turn_context"' in line
+                or b'"session_meta"' in line
             ):
                 continue
             try:
@@ -707,6 +744,87 @@ def estimate(usage: dict[str, int], rates: dict | None) -> Decimal | None:
     )
 
 
+class UsageCache:
+    """Cache complete per-thread events independently of dates and prices."""
+
+    def __init__(self, path: Path, warnings: list[str]) -> None:
+        self.warnings = warnings
+        self.db: sqlite3.Connection | None = None
+        self.pending: list[tuple[str, str, str]] = []
+        try:
+            self.db = sqlite3.connect(path, timeout=0.25)
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS rollouts ("
+                "thread_id TEXT PRIMARY KEY, fingerprint TEXT, events TEXT)"
+            )
+        except sqlite3.Error as error:
+            self.disable(error)
+
+    def disable(self, error: sqlite3.Error) -> None:
+        self.warnings.append(f"Usage cache disabled: {error}")
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+        self.pending.clear()
+
+    def flush(self) -> None:
+        """Keep write locks short, even during a long history scan."""
+        if self.db is None or not self.pending:
+            return
+        try:
+            with self.db:
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO rollouts (thread_id, fingerprint, events) "
+                    "VALUES (?, ?, ?)",
+                    self.pending,
+                )
+            self.pending.clear()
+        except sqlite3.Error as error:
+            self.disable(error)
+
+    def close(self) -> None:
+        self.flush()
+        if self.db is not None:
+            self.db.close()
+
+    @staticmethod
+    def fingerprint(stat: os.stat_result) -> str:
+        # Bump the version when the rollout parser or event representation changes.
+        return f"1:{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+
+    def read(
+        self, path: Path, thread_id: str, stat: os.stat_result, issues: Counter
+    ) -> list:
+        fingerprint = self.fingerprint(stat)
+        if self.db is not None:
+            try:
+                row = self.db.execute(
+                    "SELECT events FROM rollouts WHERE thread_id=? AND fingerprint=?",
+                    (thread_id, fingerprint),
+                ).fetchone()
+                if row:
+                    return json.loads(row[0])
+            except sqlite3.Error as error:
+                self.disable(error)
+            except (ValueError, TypeError):
+                pass  # Replace a damaged entry from its source.
+
+        notices = Counter()
+        events = scan_rollout(path, thread_id, notices)
+        issues.update(notices)
+        if self.db is not None and not notices:
+            # A writer may have appended during the scan.
+            try:
+                current = path.stat()
+            except OSError:
+                return events
+            if self.fingerprint(current) == fingerprint:
+                self.pending.append((thread_id, fingerprint, json.dumps(events)))
+                if len(self.pending) >= 64:
+                    self.flush()
+        return events
+
+
 def aggregate(
     threads: list[dict],
     home: Path,
@@ -714,10 +832,12 @@ def aggregate(
     end: datetime,
     issues: Counter,
     progress: Progress | None = None,
+    cache: UsageCache | None = None,
 ) -> tuple[list[dict], set[str]]:
     """Count per-model usage within the requested event-time range."""
     groups: dict[str, dict] = {}
     sessions: set[str] = set()
+    cutoff = start.timestamp() if start else None
     for index, thread in enumerate(threads):
         if progress:
             progress.update(
@@ -729,7 +849,28 @@ def aggregate(
         if not path.is_absolute():
             path = home / path
         try:
-            events = scan_rollout(path, thread["id"], issues)
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                if path.suffix != ".jsonl":
+                    raise
+                path = path.with_suffix(".jsonl.zst")
+                stat = path.stat()
+            # Require both clocks to agree. Keep the entire boundary second
+            # and reconstruct all pre-window counters for overlapping sessions.
+            updated = thread.get("updated_at")
+            if (
+                cutoff is not None
+                and isinstance(updated, (int, float))
+                and 0 < updated < cutoff - 1
+                and stat.st_mtime < cutoff - 1
+            ):
+                continue
+            events = (
+                cache.read(path, thread["id"], stat, issues)
+                if cache is not None
+                else scan_rollout(path, thread["id"], issues)
+            )
         except OSError:
             issues["unreadable_rollouts"] += 1
             continue
@@ -933,7 +1074,15 @@ def run(args: argparse.Namespace, progress: Progress | None = None) -> dict[str,
     issues: Counter = Counter()
     if progress:
         progress.update("Scanning usage records", announce=True)
-    rows, sessions = aggregate(threads, args.codex_home, start, end, issues, progress)
+    cache = UsageCache(
+        Path(__file__).resolve().with_name("usage-cache.sqlite"), warnings
+    )
+    try:
+        rows, sessions = aggregate(
+            threads, args.codex_home, start, end, issues, progress, cache
+        )
+    finally:
+        cache.close()
     if progress:
         progress.update(
             f"Scanned {len(threads):,}/{len(threads):,} sessions (100%) | Calculating model totals and costs",

@@ -5,22 +5,18 @@ mode: "rule"
 log-level: "info"
 ipv6: false
 external-controller: "0.0.0.0:1081"
-secret: "CqLdXB893Q0wWIYb"
+secret: "UfmncU275SQ9AACS"
 unified-delay: true
 sniffer:
+  enable: true
+  parse-pure-ip: true
+  force-dns-mapping: true
+  override-destination: false
   sniff:
     TLS:
-      ports:
-        - 443
-      override-destination: true
+      ports: [443]
     HTTP:
-      ports:
-        - 443
-      override-destination: true
-  enable: true
-  parse-pure-ip: false
-  force-dns-mapping: true
-  override-destination: true
+      ports: [80, 443]
 tun:
   enable: true
   device: "paimon"
@@ -53,7 +49,8 @@ dns:
     - "223.5.5.5"
     - "119.29.29.29"
   ipv6: false
-  enhanced-mode: "normal"
+  enhanced-mode: "redir-host"
+  respect-rules: true
   fake-ip-filter:
     - "*.lan"
     - "*.localdomain"
@@ -151,14 +148,14 @@ dns:
     - "+.media.dssott.com"
     - "+.pvp.net"
   nameserver:
-    - "https://doh.pub/dns-query#DIRECT"
-    - "https://dns.alidns.com/dns-query#DIRECT"
+    - "https://dns.alidns.com/dns-query"
+    - "https://doh.pub/dns-query"
   proxy-server-nameserver:
-    - "https://doh.pub/dns-query#DIRECT"
     - "https://dns.alidns.com/dns-query#DIRECT"
+    - "https://doh.pub/dns-query#DIRECT"
   direct-nameserver:
-    - "https://doh.pub/dns-query#DIRECT"
     - "https://dns.alidns.com/dns-query#DIRECT"
+    - "https://doh.pub/dns-query#DIRECT"
 proxies:
   - name: "test"
     server: "test.test.com"
@@ -10398,7 +10395,6 @@ rules:
   - "DOMAIN-SUFFIX,api.petametrics.com,reject"
   - "DOMAIN-SUFFIX,api.piads.vn,reject"
   - "DOMAIN-SUFFIX,api.pingstart.com,reject"
-  - "DOMAIN-SUFFIX,api.pinterest.com,reject"
   - "DOMAIN-SUFFIX,api.pinterest.com.gslb.pinterest.com,reject"
   - "DOMAIN-SUFFIX,api.placed.com,reject"
   - "DOMAIN-SUFFIX,api.placer.io,reject"

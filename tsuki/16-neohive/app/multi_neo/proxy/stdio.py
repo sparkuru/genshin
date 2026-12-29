@@ -33,12 +33,11 @@ from mcp.types import (
 )
 from mcp_types import PROTOCOL_VERSION_META_KEY
 
-from mcp_types.version import MODERN_PROTOCOL_VERSIONS
-
 from multi_neo.config import load_settings
 
 HEARTBEAT_INTERVAL_SECONDS = 60.0
 HEARTBEAT_TIMEOUT_SECONDS = 15.0
+DRAIN_TIMEOUT_SECONDS = 30.0
 
 
 def _describe(exc: BaseException) -> str:
@@ -88,6 +87,7 @@ class RelayState:
     def __init__(self) -> None:
         self.stale = False
         self.pending: set[int | str] = set()
+        self.drained = anyio.Event()
         self.initialized = anyio.Event()
         self.heartbeat_id: str | None = None
         self.heartbeat_done: anyio.Event | None = None
@@ -142,6 +142,8 @@ async def forward_upstream(
             await destination.send(message)
             if isinstance(root, (JSONRPCResponse, JSONRPCError)):
                 state.pending.discard(root.id)
+                if state.stale and not state.pending:
+                    state.drained.set()
         if state.pending:
             raise ConnectionError("upstream closed with requests pending")
     finally:
@@ -186,23 +188,21 @@ async def _log_http_failure(response: httpx2.Response) -> None:
         print(f"neohive proxy: {method} HTTP {response.status_code}", file=sys.stderr)
 
 
-def _stateless(message: SessionMessage) -> bool:
-    """Versioned requests need no initialize/initialized exchange on reconnect."""
-    request = _message_root(message)
-    if not isinstance(request, JSONRPCRequest):
-        return False
-    meta = (request.params or {}).get("_meta")
-    version = meta.get(PROTOCOL_VERSION_META_KEY) if isinstance(meta, dict) else None
-    return isinstance(version, str) and version in MODERN_PROTOCOL_VERSIONS
-
-
 @asynccontextmanager
 async def _connection(
     base_url: str,
     constraints: dict[str, Any],
     issue_token: TokenIssuer | None,
+    state: RelayState,
 ) -> AsyncIterator[tuple[Any, Any, float]]:
     """Keep credentials scoped to one upstream connection."""
+
+    async def observe_response(response: httpx2.Response) -> None:
+        # The SDK may surface a server-specific JSON-RPC error instead of a 401.
+        if response.status_code == 401:
+            state.stale = True
+        await _log_http_failure(response)
+
     token = await issue_token() if issue_token else _agent_token()
     async with httpx2.AsyncClient(
         base_url=base_url,
@@ -210,7 +210,7 @@ async def _connection(
         timeout=httpx2.Timeout(connect=5.0, read=None, write=30.0, pool=30.0),
         trust_env=False,
         follow_redirects=False,
-        event_hooks={"response": [_log_http_failure]},
+        event_hooks={"response": [observe_response]},
     ) as client:
         response = await client.post(
             "/local/v1/resources", json=constraints, timeout=15.0
@@ -260,7 +260,8 @@ async def _restore(reader: Any, writer: Any, handshake: list[SessionMessage]) ->
         root = _message_root(reply)
         if not isinstance(root, JSONRPCResponse) or root.id != initial.id:
             raise RuntimeError("upstream reinitialization failed")
-        await writer.send(handshake[1])
+        if len(handshake) == 2:
+            await writer.send(handshake[1])
 
 
 async def _relay(
@@ -276,7 +277,8 @@ async def _relay(
     """Return the first unsent request when the upstream needs replacing."""
     if handshake:
         await _restore(reader, writer, handshake)
-        state.initialized.set()
+        if len(handshake) == 2:
+            state.initialized.set()
     async with anyio.create_task_group() as group:
         group.start_soon(forward_upstream, reader, output, state)
         group.start_soon(keep_session_alive, writer, state)
@@ -299,17 +301,24 @@ async def _relay(
                 if isinstance(incoming, Exception):
                     raise incoming
                 message = incoming
-                if (
-                    (len(handshake) == 2 or (not handshake and _stateless(message)))
-                    and not state.pending
-                    and isinstance(_message_root(message), JSONRPCRequest)
-                    and (state.stale or time.time() >= expiry - 2)
+                if isinstance(_message_root(message), JSONRPCRequest) and (
+                    state.stale or time.time() >= expiry - 2
                 ):
-                    return message
+                    # Hold only the unsent request. Never replay a browser action
+                    # that may already have executed on the old connection.
+                    state.stale = True
+                    if state.pending:
+                        with anyio.move_on_after(DRAIN_TIMEOUT_SECONDS):
+                            await state.drained.wait()
+                    break
         except anyio.EndOfStream:
             return None
         finally:
             group.cancel_scope.cancel()
+    if state.pending:
+        await _report_failure(output, state.pending)
+        state.pending.clear()
+    return message
 
 
 async def _report_failure(
@@ -343,17 +352,21 @@ async def run_proxy(issue_token: TokenIssuer | None = None) -> None:
                 raise message
             while message is not None:
                 state = RelayState()
-                if not handshake and _stateless(message):
-                    state.pending.add(_message_root(message).id)
+                root = _message_root(message)
+                request = (
+                    isinstance(root, JSONRPCRequest) and root.method != "initialize"
+                )
+                if not handshake and request:
+                    state.pending.add(root.id)
                 try:
                     async with _connection(
-                        base_url, constraints, issue_token
+                        base_url, constraints, issue_token, state
                     ) as upstream:
                         message = await _relay(
                             source, output, *upstream, handshake, message, state
                         )
                 except Exception as exc:
-                    if len(handshake) != 2 and (handshake or not _stateless(message)):
+                    if len(handshake) != 2 and (handshake or not request):
                         raise
                     print(f"neohive proxy: {_describe(exc)}", file=sys.stderr)
                     root = _message_root(message)
