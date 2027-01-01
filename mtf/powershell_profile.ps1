@@ -327,6 +327,13 @@ function rsync {
     & "$bin_base_path/cwrsync/bin/rsync.exe" @args
 }
 function rcp {
+    # cwRsync interprets a Windows drive letter as a remote host.
+    for ($i = 0; $i -lt $args.Count; $i++) {
+        if ($args[$i] -match '^([a-z]):[\\/]') {
+            $drive = $Matches[1].ToLowerInvariant()
+            $args[$i] = "/cygdrive/$drive/" + $args[$i].Substring(3).Replace('\', '/')
+        }
+    }
     $savedPath, $savedShell = $env:Path, $env:SHELL
     try {
         $env:Path = "$bin_base_path/cwrsync/bin;$savedPath"
