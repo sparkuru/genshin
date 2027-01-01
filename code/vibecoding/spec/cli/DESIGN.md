@@ -9,11 +9,13 @@
 在本目录运行。需要 Python 3.10+，交互监控还需要支持 curses 的终端。只使用标准库。
 
 ```sh
+./hive
+./hive node
 ./hive tour
 ./hive watch -i 1
 ```
 
-`tour` 按 Enter 翻页，按 q 退出。进入 `watch` 后按两次 ↓ 选中任务，按 Enter 查看详情，Esc 返回，q 退出。所有状态均为模拟数据，`doctor --fix` 只展示成功画面。演示不会读取真实任务、连接服务或保存状态。
+`tour` 按 Enter 翻页，按 q 退出。进入 `watch` 后按两次 ↓ 选中任务，按 Enter 查看详情，Esc 返回，q 退出。所有状态均为模拟数据，`doctor --fix` 只展示成功画面。样机不读取真实任务或连接服务。只有下文的节点偏好示例会保存或清除本地演示设置。
 
 | 用户想知道 | 视图 | 参考命令 |
 | --- | --- | --- |
@@ -135,6 +137,37 @@ Suggestions
 
 #### 偏好设置
 
+对有默认值的对象，优先让同一个名词承担查询和设置。裸命令展示生效值和常用入口，完整参数留给帮助页。用具体名词替换下表中的 `NAME`，例如 `node`、`worker` 或 `model`。
+
+| 调用 | 默认约定 |
+| --- | --- |
+| `tool` | 显示本地概览，提供进入偏好查询的命令 |
+| `tool NAME` | 只读，列出生效值、来源、可选项与可复制的修改命令 |
+| `tool NAME VALUE` | 校验通过后持久保存，说明影响范围和生效时间 |
+| `tool NAME --reset` | 只清除该项偏好，显示回退后的值与来源 |
+| `tool --NAME VALUE COMMAND` | 只覆盖本次执行，不写配置 |
+
+选择优先级通常是单次参数、环境变量（如支持）、已保存偏好、内置默认。区分“当前生效”和“已保存”，尤其在临时覆盖生效时。查询无需联网，连接验证单独提供。拒绝无效值时保留原设置。已有工具保留兼容入口，在帮助中标明别名。
+
+##### 运行偏好样机
+
+在本目录依次运行，观察跨进程保存和单次覆盖。节点均为虚构数据。`node` 和 `status` 共用演示偏好，其他演示画面使用固定样本。
+
+```sh
+./hive                       # 从 Suggestions 找到 node
+./hive node                  # 查看 atlas、luna、sol
+./hive node luna             # 为当前用户保存 luna
+./hive --node sol node       # 当前 sol，已保存 luna
+./hive status                # 下一次调用仍是 luna
+./hive node typo             # 预期失败，提示可选值
+./hive node                  # 确认仍为 luna
+./hive node --reset          # 清除演示偏好，恢复 atlas
+```
+
+样机只将节点名保存到 `~/.local/state/hive-cli-demo/node`。可将 `HIVE_DEMO_DIR` 指向独立的演示目录，保存和重置只操作其中的 `node` 文件。
+
+##### 反馈检查
+
 | 操作 | 输出要回答的问题 |
 | --- | --- |
 | 查询 | 当前作用于谁，哪些值已保存，哪些沿用默认值？ |
@@ -215,6 +248,17 @@ demo
 
 ## 终端与脚本
 
+数据命令按 stdout 是否连接终端决定默认格式。先生成一份结果，再分别渲染为文本或 JSON，避免两套输出对同一状态给出不同结论。
+
+| 场景 | 默认输出 |
+| --- | --- |
+| stdout 为 TTY | 面向人的概览、反馈和下一步 |
+| stdout 接入管道或文件 | 单份 JSON，结构与显式 `--json` 一致 |
+| 显式 `--json` | 即使连接终端也只输出 JSON |
+| `NO_COLOR` 或 `TERM=dumb` | 关闭颜色，保持原来的输出格式 |
+
+帮助、版本、文本教程（如 `tour`）和直接导出原始内容的命令保留其文本或原始格式。已有脚本依赖旧格式时，保留原契约并说明如何显式请求 JSON。错误和诊断写到 stderr，失败返回非零退出码。脚本读取稳定字段，如 `current`、`saved`、`source`，避免从带颜色的标签推断状态。
+
 - 交互终端按语义着色。设置 `NO_COLOR`、使用 `TERM=dumb` 或重定向输出时，普通文本关闭 ANSI 样式。全屏无色模式仍用反显指示选择。
 - `ps` 输出一次后结束。`watch` 只有在输入和输出都支持交互时进入全屏，否则输出一份 JSON 快照并退出。
 - `--json` 只向 stdout 写入可解析的数据，避免混入标题、提示、控制序列和进度动画。正式工具宜单独提供稳定的状态字段。
@@ -223,6 +267,9 @@ demo
 ## 对照检查
 
 ```sh
+./hive node | python3 -m json.tool
+./hive --node sol node --json | python3 -m json.tool
+COLUMNS=48 ./hive node
 COLUMNS=48 ./hive -h
 COLUMNS=36 ./hive ps
 NO_COLOR=1 ./hive doctor

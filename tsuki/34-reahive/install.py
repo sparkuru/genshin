@@ -26,6 +26,7 @@ FILES = (
     "scripts/server.py",
     "scripts/node.py",
     "scripts/protocol.py",
+    "scripts/cli_ui.py",
     "service.py",
     "runtime/Dockerfile",
     "runtime/entry.sh",

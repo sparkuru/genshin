@@ -5,7 +5,7 @@ mode: "rule"
 log-level: "info"
 ipv6: false
 external-controller: "0.0.0.0:1081"
-secret: "UfmncU275SQ9AACS"
+secret: "BR0LOMWVztoIRYx6"
 unified-delay: true
 sniffer:
   enable: true
@@ -24470,6 +24470,7 @@ rules:
   - "DOMAIN-SUFFIX,tmfmazu-wangka.m.qq.com,reject"
   - "DOMAIN-SUFFIX,qqpatch.gtime.cn,reject"
   - "DOMAIN-SUFFIX,qqdata.ab.qq.com,reject"
+  - "DOMAIN-SUFFIX,downv6.qq.com,reject"
   - "DOMAIN-SUFFIX,dldir1v6.qq.com,reject"
   - "DOMAIN-SUFFIX,configsvr.msf.3g.qq.com,reject"
   - "DOMAIN-SUFFIX,tpstelemetry.tencent.com,reject"
@@ -24478,6 +24479,9 @@ rules:
   - "DOMAIN-SUFFIX,qappcenterv6.3g.qq.com,reject"
   - "DOMAIN-SUFFIX,v6.mobilelog.upqzfile.com,reject"
   - "DOMAIN-SUFFIX,ssl.log.wtlogin.qq.com,reject"
+  - "DOMAIN-SUFFIX,otheve.beacon.qq.com,reject"
+  - "DOMAIN-SUFFIX,galileotelemetry.tencent.com,reject"
+  - "DOMAIN-SUFFIX,rdt.tfogc.com,reject"
   - "DOMAIN-SUFFIX,dandanplay.net,DIRECT"
   - "IP-CIDR,111.67.194.53/24,outside,no-resolve"
   - "IP-CIDR,175.10.86.178/24,outside,no-resolve"

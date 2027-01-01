@@ -26,7 +26,7 @@ python3 reahive/install.py --prefix "$HOME/.local/share/reahive" \
 
 > 用 reahive 在 lab 上分析内置样例的 ticket_price 函数。用白话解释计算公式并给出证据。
 
-内置样例已经在节点中，预期返回值等价于数量乘 7 再加 13。对自己的文件，告诉 Agent 本机文件路径、目标节点和想弄清楚的问题。
+内置样例已经在节点中，预期返回值等价于数量乘 7 再加 13。对自己的文件，直接说「用 ReaHive 分析 /path/to/app.apk，识别文件类型」。客户端会自动将指定文件发到当前默认节点，无需再次确认。临时使用其他节点时再指定节点名。
 
 ## 在自己的电脑上安装
 
@@ -53,6 +53,23 @@ python3 install.py --server --service --bind 192.168.9.13 --port 7891 --allow 19
 
 ## 节点和日常命令
 
+在终端输入 `reahive` 查看当前节点、选择来源和常用命令。概览、节点管理、`config` 和 `doctor` 都只读写本地配置。用 `health` 单独检查连接。
+
+```sh
+reahive node                         # 查看节点
+reahive node add lab http://192.168.9.13:7891
+reahive node lab                     # 保存默认节点，也可用 reahive use lab
+reahive --node local health          # 仅这次检查本机
+reahive config                       # 对照生效值和保存值
+reahive doctor                       # 检查配置
+reahive node local                   # 切回本机
+reahive node remove lab              # 移除未使用的节点
+```
+
+添加节点不会覆盖已有地址或主动切换。切换后，共用同一配置的终端和 Agent 在下次调用时生效。若当前 shell 设置了 `REAHIVE_NODE`，可用 `unset REAHIVE_NODE` 恢复保存值。
+
+本地视图、健康检查和能力列表在终端使用可读排版，重定向或加 `--json` 时输出 JSON。兼容命令 `reahive nodes` 在管道中保留星号文本列表。分析结果沿用上游格式，用 `--json` 请求结构化报告。设置 `NO_COLOR=1` 关闭颜色。
+
 `--connect 名称=URL` 会在客户端添加节点并设为默认，保留其他条目，改写前备份已有文件。可再次运行已安装目录中的 install.py 添加节点。配置位于 `~/.config/reahive/nodes.json`，格式见 [示例](nodes.example.json)。可设置 REAHIVE_CONFIG 指定另一份文件。优先级为 --node、REAHIVE_NODE、配置 default、内置 local。不会自动重试其他节点。旧版别名条目需逐一改为 URL。
 
 ```sh
@@ -70,6 +87,8 @@ reahive --node lab guide
 - 服务提供 GET /health、GET /v1/capabilities、POST /v1/run。客户端通过 HTTP 直接连接节点，不要求远程登录、Docker 权限或代理环境变量。服务不提供部署、命令执行或路径浏览接口。
 
 ## 更新、验证与分发
+
+更新独立安装的客户端时，从新版解压目录运行 `python3 install.py --prefix "$HOME/.local/share/reahive" --cli --codex`，将路径和客户端选项换成原安装值。省略 `--connect` 可保留当前默认节点。若客户端直接链接到源码仓库，更新仓库即可。
 
 在节点安装目录更新官方代码。只有已提交的 HEAD 快照会送入构建环境。上游 CLI 和官方 Skill 同步进入镜像。检查通过后才切换 reahive:active。建议每个节点一次只做一个部署。
 

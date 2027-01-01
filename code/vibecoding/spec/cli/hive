@@ -6,6 +6,8 @@ import os
 import shutil
 import sys
 import textwrap
+import tempfile
+from pathlib import Path
 
 sys.dont_write_bytecode = True
 import hive_monitor  # noqa: E402
@@ -29,6 +31,7 @@ GROUPS = {
         },
     },
     "Network": {
+        "Preferences": {"node": "Show or save the default demo node"},
         "Peer connections": {
             "peers": "List paired and discovered nodes",
             "pair": "Preview a new peer connection",
@@ -75,6 +78,7 @@ SAMPLES = {
 }
 NEXT = {
     "status": [
+        ("hive node", "View or change the demo node"),
         ("hive doctor", "Inspect the connection"),
         ("hive peers", "List nearby nodes"),
     ],
@@ -145,7 +149,9 @@ class ColoredArgumentParser(argparse.ArgumentParser):
         if name == "hive":
             parts.extend(
                 [
-                    CLIStyle.line("Usage: hive [command] [options]"),
+                    CLIStyle.line(
+                        "Usage: hive [--node NAME] [--json] [command] [options]"
+                    ),
                     CLIStyle.line("Run hive to see the local overview.", 90),
                 ]
             )
@@ -159,6 +165,8 @@ class ColoredArgumentParser(argparse.ArgumentParser):
                 CLIStyle.section(
                     "Help",
                     [
+                        ("--node NAME", "Override status or node for this call"),
+                        ("--json", "Print data as JSON (automatic in pipes)"),
                         ("hive tour", COMMANDS["tour"]),
                         ("hive <cmd> -h", "Show command options and examples"),
                         ("-h, --help", "List commands"),
@@ -173,6 +181,18 @@ class ColoredArgumentParser(argparse.ArgumentParser):
             )
             options = [("-h, --help", "Show this help")]
             examples = [(f"hive {name}", COMMANDS[name])]
+            if name == "node":
+                parts[1] = "Usage: hive node [NAME | --reset] [--json]"
+                options += [
+                    ("NAME", "Save atlas, luna or sol for future demo calls"),
+                    ("--reset", "Clear the saved selection"),
+                    ("--json", "Print JSON"),
+                ]
+                examples += [
+                    ("hive node luna", "Save luna"),
+                    ("hive --node sol status", "Preview sol once"),
+                    ("hive node --reset", "Restore atlas"),
+                ]
             if name == "doctor":
                 options.insert(0, ("--fix", "Preview a successful repair"))
                 examples.append(("hive doctor --fix", "Show the recovery report"))
@@ -195,7 +215,7 @@ class ColoredArgumentParser(argparse.ArgumentParser):
                             ],
                         )
                     )
-            elif name != "tour":
+            elif name not in ("tour", "node"):
                 options.extend(
                     [
                         ("--json", "Print sample data as JSON"),
@@ -206,19 +226,115 @@ class ColoredArgumentParser(argparse.ArgumentParser):
                 [
                     CLIStyle.section("Options", options),
                     CLIStyle.section("Examples", examples),
-                    "\n" + CLIStyle.line("Sample data only. No changes are saved.", 90),
+                    "\n"
+                    + CLIStyle.line(
+                        "Demo preference only. No service is contacted."
+                        if name == "node"
+                        else "Sample data only. No changes are saved.",
+                        90,
+                    ),
                 ]
             )
         return "\n".join(parts) + "\n"
 
     def error(self, message: str) -> None:
         """Give a short recovery hint."""
-        self.exit(2, CLIStyle.color("✗ " + message, 31) + "\n  Try hive -h\n")
+        hint = (
+            "hive node"
+            if self.prog.endswith(" node") or "--node" in message
+            else "hive -h"
+        )
+        self.exit(2, CLIStyle.color("✗ " + message, 31) + f"\n  Try {hint}\n")
 
 
-def screen(name: str, fix: bool = False, raw: bool = False, log: bool = False) -> str:
+NODES = ("atlas", "luna", "sol")
+STATE = (
+    Path(os.getenv("HIVE_DEMO_DIR", "~/.local/state/hive-cli-demo")).expanduser()
+    / "node"
+)
+
+
+def preference(args):
+    """Persist only the demo selection. Reads never create state."""
+    action = "show"
+    if args.reset:
+        STATE.unlink(missing_ok=True)
+        saved = None
+        action = "reset"
+    elif args.name:
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=STATE.parent, delete=False) as tmp:
+            tmp.write(args.name + "\n")
+        try:
+            os.replace(tmp.name, STATE)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+        saved = args.name
+        action = "save"
+    else:
+        try:
+            saved = STATE.read_text().strip()
+        except FileNotFoundError:
+            saved = None
+        if saved is not None and saved not in NODES:
+            raise ValueError("Invalid saved node. Run hive node --reset")
+    return {
+        "current": args.node or saved or NODES[0],
+        "source": "override" if args.node else "saved" if saved else "built-in",
+        "saved": saved,
+        "choices": NODES,
+        "action": action,
+    }
+
+
+def node_screen(pref, raw):
+    if raw:
+        return json.dumps({"command": "node", **pref})
+    title = {
+        "save": "✓ Saved for future demo calls",
+        "reset": "✓ Cleared saved demo node",
+    }.get(pref["action"])
+    result = (
+        CLIStyle.color(title, 32) if title else CLIStyle.color("Hive · sample data", 36)
+    )
+    result += "\n" + CLIStyle.section(
+        "Demo node",
+        [
+            ("Current", pref["current"]),
+            ("Source", pref["source"]),
+            ("Saved", pref["saved"] or "None"),
+            ("Scope", "Local demo user"),
+        ],
+    )
+    result += "\n" + CLIStyle.section(
+        "Nodes",
+        [
+            (name, "Selected" if name == pref["current"] else "Available")
+            for name in NODES
+        ],
+    )
+    steps = [
+        (f"hive node {n}", "Save as default")
+        for n in NODES
+        if n != (pref["saved"] or NODES[0])
+    ]
+    if pref["saved"]:
+        steps.append(("hive node --reset", "Restore built-in atlas"))
+    steps.append(("hive status", "Check the effective demo node"))
+    return result + "\n" + CLIStyle.section("Next steps", steps)
+
+
+def screen(
+    name: str, fix: bool = False, raw: bool = False, log: bool = False, pref=None
+) -> str:
     """Return one independent sample screen."""
     rows = SAMPLES[name]
+    if pref:
+        rows = [
+            ("Node", pref["current"] + ".local"),
+            ("Source", pref["source"]),
+            *rows[1:],
+        ]
     if fix:
         rows = [
             ("Sessions", "✓ Reconnected 1 session"),
@@ -230,6 +346,7 @@ def screen(name: str, fix: bool = False, raw: bool = False, log: bool = False) -
                 "demo": True,
                 "command": name,
                 "results": dict(rows),
+                **({"node": pref} if pref else {}),
                 **({"events": SAMPLES["logs"]} if log else {}),
             },
             ensure_ascii=False,
@@ -251,20 +368,46 @@ def main() -> int:
     """Run a single preview or a guided tour."""
     parser = ColoredArgumentParser(prog="hive")
     parser.add_argument("-v", "--version", action="version", version="Hive 0.1.0")
+    parser.add_argument("--node", choices=NODES)
+    parser.add_argument("--json", action="store_true", dest="force_json")
+    parser.set_defaults(name=None, reset=False)
     sub = parser.add_subparsers(dest="command")
     for name in COMMANDS:
         child = sub.add_parser(name)
-        if name in ("ps", "watch"):
+        if name == "node":
+            group = child.add_mutually_exclusive_group()
+            group.add_argument("name", nargs="?", choices=NODES)
+            group.add_argument("--reset", action="store_true")
+            child.add_argument("--json", action="store_true")
+        elif name in ("ps", "watch"):
             child.add_argument("-v", "--verbose", action="store_true")
             child.add_argument("--json", action="store_true")
             if name == "watch":
                 child.add_argument("-i", "--interval", type=float, default=2)
-        elif name != "tour":
+        elif name not in ("tour", "node"):
             child.add_argument("--json", action="store_true")
             child.add_argument("--log", action="store_true")
         if name == "doctor":
             child.add_argument("--fix", action="store_true")
     args = parser.parse_args()
+    if args.node and (
+        args.command not in (None, "status", "node") or args.name or args.reset
+    ):
+        parser.error("--node applies to status or node queries only")
+    if args.command == "tour" and args.force_json:
+        parser.error("tour is a text walkthrough. Use hive --json for status")
+    args.json = (
+        args.force_json or getattr(args, "json", False) or not sys.stdout.isatty()
+    )
+    pref = None
+    if args.command in (None, "status", "node"):
+        try:
+            pref = preference(args)
+        except (OSError, ValueError) as exc:
+            parser.error(f"{STATE}: {exc}")
+        if args.command == "node":
+            print(node_screen(pref, args.json))
+            return 0
     if args.command in ("ps", "watch"):
         try:
             return hive_monitor.run(args)
@@ -277,6 +420,7 @@ def main() -> int:
                 getattr(args, "fix", False),
                 getattr(args, "json", False),
                 getattr(args, "log", False),
+                pref,
             )
         )
         return 0

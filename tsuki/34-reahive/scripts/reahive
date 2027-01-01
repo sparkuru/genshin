@@ -13,17 +13,21 @@ import tempfile
 from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
-from protocol import MAX_RESULT, validate  # noqa: E402
+import cli_ui  # noqa: E402
+from protocol import MAX_RESULT, OPS, validate  # noqa: E402
 
 CONFIG = Path(os.getenv("REAHIVE_CONFIG", "~/.config/reahive/nodes.json")).expanduser()
 LOCAL = "http://127.0.0.1:7891"
 
 
 def connect(url):
+    if not isinstance(url, str) or any(c.isspace() or not c.isprintable() for c in url):
+        raise ValueError("invalid node URL")
     dest = urlsplit(url)
     if (
         dest.scheme not in ("http", "https")
         or not dest.hostname
+        or dest.port == 0
         or dest.username is not None
         or dest.path not in ("", "/")
         or dest.query
@@ -96,19 +100,52 @@ def call(url, args):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--version", action="store_true", help="show node REA version")
-    p.add_argument("--node", help="configured node name")
-    p.add_argument("--out", type=Path, help="create a new local result file")
-    p.add_argument(
-        "command",
-        nargs=argparse.REMAINDER,
-        help="nodes | health | capabilities | guide | inspect-artifact @file | decompile @file symbol | deploy | serve",
-    )
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--version", action="store_true")
+    p.add_argument("--node")
+    p.add_argument("--out", type=Path)
+    p.add_argument("command", nargs=argparse.REMAINDER)
     a = p.parse_args()
-    if not a.command and not a.version:
-        p.print_help()
+    cmd = a.command[0] if a.command else ""
+    if a.help:
+        cli_ui.help_page()
         return 0
+    if cmd in (
+        "node",
+        "nodes",
+        "use",
+        "config",
+        "doctor",
+        "health",
+        "capabilities",
+        "guide",
+    ):
+        if a.command[-1] in ("--help", "-h"):
+            action = (
+                a.command[1]
+                if cmd == "node"
+                and len(a.command) > 2
+                and a.command[1] in ("add", "remove")
+                else ""
+            )
+            cli_ui.help_page(cmd, action)
+            return 0
+        if a.command[-1] == "--json":
+            a.json = True
+            a.command.pop()
+    elif cmd in OPS:
+        if a.command[1:] == ["-h"]:
+            a.command[1] = "--help"
+        elif a.json and a.command[-1] != "--json":
+            a.command.append("--json")
+    elif cmd and cmd not in ("deploy", "serve"):
+        raise ValueError(f"unknown command {cmd!r}. Run reahive -h")
+    if cmd and a.version:
+        p.error("--version cannot be combined with a command")
+    if a.json and cmd in ("deploy", "serve", "guide"):
+        p.error(f"{cmd} only supports text output")
     if a.command[:1] in (["deploy"], ["serve"]):
         if a.node or a.out or a.version:
             p.error("deploy and serve are local administration commands")
@@ -121,22 +158,40 @@ def main():
 
             serve(a.command[1:])
         return 0
-    cfg = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    try:
+        cfg = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{CONFIG}: {exc}") from exc
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("nodes", {}), dict):
+        raise ValueError(f"invalid configuration in {CONFIG}")
+    if not a.version and cmd in ("", "node", "nodes", "use", "config", "doctor"):
+        if a.out:
+            p.error("--out requires a remote result")
+        return cli_ui.local_view(a, cfg, CONFIG, LOCAL, connect)
     nodes = {"local": LOCAL, **cfg.get("nodes", {})}
     node = a.node or os.getenv("REAHIVE_NODE") or cfg.get("default", "local")
-    if a.command == ["nodes"]:
-        for key, url in nodes.items():
-            print("*" if node == key else " ", key, url)
-        return 0
-    if node not in nodes:
-        raise ValueError(f"unknown node {node!r}, check {CONFIG}")
+    if not isinstance(node, str) or node not in nodes:
+        raise ValueError(f"unknown node {node!r}, run reahive node to list choices")
     if a.out and os.path.lexists(a.out):
         raise ValueError(f"output exists: {a.out}")
     args = ["--version"] if a.version else a.command
     try:
         status, data = call(nodes[node], args)
     except (OSError, http.client.HTTPException, ValueError) as e:
-        raise ValueError(f"{node}: {e}") from e
+        hint = (
+            "Run reahive node to check the endpoint"
+            if isinstance(e, (ConnectionError, TimeoutError, http.client.HTTPException))
+            else f"Run reahive {cmd} -h for usage"
+        )
+        raise ValueError(f"{node}: {e}\n  {hint}") from e
+    if (
+        not (status or a.out or a.json or a.version)
+        and sys.stdout.isatty()
+        and cmd in ("health", "capabilities")
+    ):
+        return cli_ui.remote_view(cmd, data, node)
+    if not status and a.json and a.version:
+        data = json.dumps({"version": data.decode().strip()}).encode()
     if status or not a.out:
         stream = sys.stderr.buffer if status else sys.stdout.buffer
         stream.write(data)
@@ -157,4 +212,7 @@ if __name__ == "__main__":
     except subprocess.CalledProcessError as exc:
         sys.exit(exc.returncode)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
-        sys.exit(f"reahive: {exc}")
+        if "--json" in sys.argv[1:]:
+            print(json.dumps({"error": str(exc)}), file=sys.stderr)
+            sys.exit(1)
+        sys.exit(f"✗ ReaHive · {exc}" if sys.stderr.isatty() else f"reahive: {exc}")
