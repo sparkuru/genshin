@@ -332,7 +332,14 @@ function rcp {
         if ($args[$i] -match '^([a-z]):[\\/]') {
             $drive = $Matches[1].ToLowerInvariant()
             $args[$i] = "/cygdrive/$drive/" + $args[$i].Substring(3).Replace('\', '/')
+        } elseif ($args[$i] -match '^\.{1,2}\\') {
+            $args[$i] = $args[$i].Replace('\', '/')
         }
+    }
+    # Let Windows manage permissions and ownership on local destinations.
+    $localOptions = @()
+    if ($args.Count -ge 2 -and $args[-1] -notmatch '^[^/\\]+:') {
+        $localOptions = @('--no-perms', '--no-owner', '--no-group')
     }
     $savedPath, $savedShell = $env:Path, $env:SHELL
     try {
@@ -340,7 +347,7 @@ function rcp {
         # ProxyJump needs a shell, and cwRsync looks for known_hosts under / by default.
         $env:SHELL = "$bin_base_path/git/bin/sh.exe" -replace '^([a-zA-Z]):', '/cygdrive/$1'
         $knownHosts = ($HOME.Replace('\','/') -replace '^([a-zA-Z]):', '/cygdrive/$1') + '/.ssh/known_hosts'
-        & "$bin_base_path/cwrsync/bin/rsync.exe" -avz --progress -e "ssh -o UserKnownHostsFile=$knownHosts" @args
+        & "$bin_base_path/cwrsync/bin/rsync.exe" -avz @localOptions --progress -e "ssh -o UserKnownHostsFile=$knownHosts" @args
     } finally {
         $env:Path, $env:SHELL = $savedPath, $savedShell
     }
